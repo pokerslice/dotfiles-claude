@@ -220,8 +220,17 @@
 #     waiter wins) and checking what was moved; a lock moved by mistake is
 #     given back by rename(2) or removed, never moved into another lock, and
 #     what a killed run left moved aside the next run removes; a lock that
-#     holds anything else is refused; the lock is released on HUP, INT, PIPE
-#     and TERM as well as on exit, and only by the process whose PID it holds;
+#     holds anything else is refused, as is a `pid` that is a link, not a plain
+#     file or too long, which is never read through; a run holds the lock only
+#     while the lock that carries the name holds its PID; the lock is released
+#     on HUP, INT, PIPE and TERM as well as on exit, and only when its PID is
+#     read there;
+#   * just before the rename, the record and gate.json must be the bytes they
+#     were when the run judged them, so a record written while its lock was away
+#     is not overwritten, and the run must still hold the lock. All of these are
+#     checks and not holds: what changes between a check and the step it guards
+#     (the rename; the removal of the lock on release; the open of `pid`) is not
+#     seen (unenforced);
 #     DEFERRED: AB#1082 (CR-4 header-comment-stale)
 #   * every untrusted value echoed into a diagnostic is stripped of every
 #     control and format character (tag characters included), the line and
@@ -330,6 +339,14 @@
 #      read: bash's source. Not covered: another attribute the caller gives a
 #      name this script uses (a nameref, say) — that is a caller who controls
 #      this shell, which the next paragraph says this scrub is not a boundary for.
+#   7. The caller's options that change what a glob or a pattern matches
+#      (failglob, nullglob, noglob, dotglob, nocaseglob, nocasematch, extglob),
+#      noclobber, and the variable GLOBIGNORE are reset, the options before step
+#      6 runs and the variable after it (a readonly one is step 6's refusal):
+#      with failglob on, a glob that matched nothing ended the script, on bash
+#      3.2 with status 0 and nothing recorded. NOT covered: an exported
+#      SHELLOPTS of noexec (no command runs) or onecmd (the shell stops after
+#      the first) ends the run with status 0 and nothing done (unenforced).
 # What this holds, and what it does not. It is complete for functions the
 # caller exported (BASH_FUNC_*) and for functions and aliases a BASH_ENV merely
 # defines — a DEBUG trap that defines one, too, up to the command that clears
@@ -370,6 +387,11 @@ case "$(builtin declare -F)" in
   *) builtin echo "record.sh: a shell function inherited from the caller could not be dropped — nothing was done" >&2
      builtin exit 1;;
 esac
+
+# Step 7 of the scrub (header), its options half: set before step 6, so that
+# step 6's own patterns match exactly.
+\set +f +C
+builtin shopt -u failglob nullglob dotglob nocaseglob nocasematch extglob
 
 # Step 6 of the scrub (header): a readonly variable bash did not make readonly
 # itself is a refusal. It runs in a subshell, so its own variables are gone
@@ -426,6 +448,7 @@ if ! (
 ); then
   builtin exit 1
 fi
+builtin unset GLOBIGNORE  # step 7's other half
 
 set -euo pipefail
 
@@ -580,11 +603,13 @@ fi
 # the lock. Signals are turned into exits so the EXIT trap runs for them too —
 # a run killed by SIGPIPE (`record.sh ... | head -1`) must not leave its lock.
 # ---------------------------------------------------------------------------
-created_claude=0; locked=0; tmp=""; lock=""; scratch=""; claude=""; aside=""
+created_claude=0; locked=0; tmp=""; lock=""; scratch=""; claude=""; aside=""; aside_stale=0
 cleanup() {
   [ -z "$tmp" ] || rm -f "$tmp"
   # Only a lock that still holds this process's PID is this process's to
-  # remove: one moved aside and replaced meanwhile belongs to another run.
+  # remove: one moved aside and replaced meanwhile belongs to another run. A
+  # check and then a removal by name: a replacement that lands between the two
+  # is removed (unenforced).
   if [ "$locked" -eq 1 ] && lock_kept; then
     rm -f "$lock/pid" 2>/dev/null || true
     rmdir "$lock" 2>/dev/null || true
@@ -1992,17 +2017,18 @@ lock_mtime() {
 # A lock with no PID — an empty directory, or one with an empty PID file — is a
 # holder that is taking the lock this instant (its PID follows the mkdir at
 # once) or one killed before it got that far. Older than this many seconds it is
-# the second.
+# taken for the second; a run that was only stopped that long then finds its PID
+# is not in the lock at the name (claim_lock).
 LOCK_EMPTY_STALE_SECONDS=2
 
 # return_lock <aside> — give a moved-aside lock its name back with one
-# rename(2), through perl as scripts/install.sh does (store_relink). Not `mv`:
+# rename(2), through perl as scripts/install.sh does (atomic_rename). Not `mv`:
 # `mv` moves INTO a directory that is already there, so a lock another run had
 # taken meanwhile got the moved one nested inside it, and every later run
 # refused it (CR-32). rename(2) fails where the name holds anything but an empty
 # directory. An empty one is replaced: a run that has not written its PID yet
 # then finds one that is not its own (claim_lock) and waits, and a holder that
-# is releasing fails its rmdir, which it ignores. Returns 0 only when <aside> is
+# is releasing has its rmdir fail, which it ignores. Returns 0 only when <aside> is
 # gone: with no perl, or one that fails or does nothing, it is still there and
 # the caller removes it.
 return_lock() {
@@ -2012,11 +2038,13 @@ return_lock() {
 
 # settle_aside — for the signal traps: a signal that lands while this run has a
 # lock moved aside gives it back as it was, or removes it where the name has
-# been taken, so the run leaves no moved-aside lock behind (R38). No command
-# substitution, for the reason lock_still_held gives.
+# been taken, so the run leaves no moved-aside lock behind (R38). One already
+# judged stale (aside_stale) is only removed: its PID file may be gone, and an
+# empty lock must not be put back under the name. No command substitution, for
+# the reason read_pid gives.
 settle_aside() {
   [ -d "$aside" ] || return 0
-  return_lock "$aside" && return 0
+  if [ "$aside_stale" -eq 0 ] && return_lock "$aside"; then return 0; fi
   rm -f "$aside/pid" 2>/dev/null || true
   rmdir "$aside" 2>/dev/null || true
 }
@@ -2024,8 +2052,10 @@ settle_aside() {
 # sweep_asides — remove what runs that are gone left moved aside. A run killed
 # outright (SIGKILL) while it was breaking a lock runs no trap (R38). The
 # directory's name holds that run's PID; once there is no such process, nothing
-# else will look at it again. Only a real directory of that name is touched, and
-# of it only the PID file and then the directory, if that left it empty.
+# else will look at it again. So it is removed even where the PID inside is a
+# live holder's, which then refuses. Only a real directory of that name is
+# touched, and of it only the PID file and then the directory, if that left it
+# empty.
 sweep_asides() {
   local d owner msg
   for d in "$lock".stale.*; do
@@ -2049,19 +2079,27 @@ sweep_asides() {
 # stale lock and took a new one between this one's look and its move, a newer
 # lock was moved: it is given back at once when its holder is alive and the lock
 # name holds nothing but, at most, an empty directory (return_lock), and
-# otherwise removed. Its holder waits out a moment with no lock name (claim_lock,
-# lock_kept), checks before it renames the record that the lock still holds its
-# PID and refuses if not, and its cleanup never removes a lock that is not its
-# own. That is a check, not a hold: a move that lands between the check and the
-# rename of the record is not seen (unenforced). Returns 0 when it removed a
-# stale lock, 1 otherwise. `aside` is global for the signal traps.
+# otherwise removed. Its holder waits out a moment with no lock name (lock_kept),
+# but refuses where it finds another run's directory at the name, even a
+# still-empty one its own lock is about to replace. Before it renames the record
+# it checks that the record and gate.json are the ones it judged, so a record
+# another run wrote while the lock was away stands, and then that the lock still
+# holds its PID; its cleanup removes the lock only when it reads its own PID
+# there. These are checks, not holds: a move or a write that lands between a
+# check and the step it guards (the rename of the record; the removal of the
+# lock) is not seen (unenforced). Returns 0 when it removed a stale lock, 1 otherwise. `aside` and
+# `aside_stale` are global for the signal traps.
 # DEFERRED: AB#1084 (CR-37 duplicated-lock-helper)
+# DEFERRED: AB#1169 (R-3 doc-drift, R-4 unasserted-staging)
 break_stale_lock() {
   local seen="$1" why="$2" now
+  aside_stale=0
   aside="$lock.stale.$$.${RANDOM}"
   mv "$lock" "$aside" 2>/dev/null || return 1
-  now="$(cat "$aside/pid" 2>/dev/null || true)"
+  read_pid "$aside"
+  now="$PID_READ"
   if [ "$now" = "$seen" ]; then
+    aside_stale=1
     rm -f "$aside/pid" 2>/dev/null || true
     rmdir "$aside" 2>/dev/null \
       || refuse "moved a stale lock aside to $(clean "$aside") but cannot remove it — nothing was recorded; check it and remove it"
@@ -2089,34 +2127,62 @@ break_stale_lock() {
   return 1
 }
 
+# read_pid <lock dir> — set PID_READ from <dir>/pid. Only a plain file that is
+# no link is opened (a FIFO would hang the run, and a link would read a file
+# from outside the lock), and at most 32 characters of it are read, fewer than
+# that making a PID file: PID_READ is then its first line. It is "?" for a `pid`
+# this script does not write (a link, not a plain file, 32 characters or more),
+# and empty when there is none or it cannot be read. The look at the file's type
+# and its open are two steps (unenforced).
+# Builtins only: it also runs from the signal trap's cleanup, where a command
+# substitution is not to be relied on.
+PID_READ=""
+read_pid() {
+  local f="$1/pid" raw=""
+  PID_READ=""
+  # Each test is true of what is there; a file removed meanwhile fails them all.
+  if [ -L "$f" ] || [ -d "$f" ] || [ -p "$f" ] || [ -S "$f" ] || [ -b "$f" ] || [ -c "$f" ]; then
+    PID_READ="?"
+    return 0
+  fi
+  [ -f "$f" ] || return 0
+  { IFS= read -r -d '' -n 32 raw <"$f"; } 2>/dev/null || true
+  if [ "${#raw}" -ge 32 ]; then PID_READ="?"; else PID_READ="${raw%%$'\n'*}"; fi
+}
+
 # claim_lock — after this process's mkdir of the lock: write its PID, which is
 # the claim. The file is created only if absent (noclobber: O_CREAT|O_EXCL), so
 # where two runs each believe they made the directory — one of them after a
-# waiter moved the first aside and put it back — exactly one holds it, as with
-# scripts/boards/mock.sh's claim file. A directory that is gone a moment (moved
-# aside by a waiter, which puts a live lock back) is waited for briefly.
+# waiter moved the first aside and put it back — only one writes it, as with
+# scripts/boards/mock.sh's claim file. The write can land in a file that is no
+# longer in the lock: a run stopped between creating and writing it for longer
+# than LOCK_EMPTY_STALE_SECONDS has its lock broken. So the claim holds only
+# when the lock that carries the name is read to hold this PID (lock_kept).
+# `locked` says a claim was written, so that cleanup releases it, and
+# acquire_lock takes it up, if it is at the name after all.
 claim_lock() {
   local _
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if ( set -C; printf '%s\n' "$$" >"$lock/pid" ) 2>/dev/null; then return 0; fi
+    if ( set -C; printf '%s\n' "$$" >"$lock/pid" ) 2>/dev/null; then
+      locked=1
+      lock_kept && return 0
+      return 1
+    fi
     { [ -e "$lock/pid" ] || [ -L "$lock/pid" ]; } && return 1   # another run's claim
     sleep 0.05
   done
   return 1
 }
 
-# lock_still_held — the lock directory still holds this process's PID. Read
-# with the `read` builtin, not $(cat ...): it also runs from the signal trap's
-# cleanup, where a command substitution is not to be relied on.
+# lock_still_held — the lock directory holds this process's PID.
 lock_still_held() {
-  local p=""
   [ "$locked" -eq 1 ] || return 1
-  { IFS= read -r p <"$lock/pid"; } 2>/dev/null || true
-  [ "$p" = "$$" ]
+  read_pid "$lock"
+  [ "$PID_READ" = "$$" ]
 }
 
 # lock_kept — lock_still_held, waiting out a moment in which the lock name is
-# empty: a waiter that moved this live lock aside by mistake puts it back at
+# free: a waiter that moved this live lock aside by mistake puts it back at
 # once (break_stale_lock). A lock name another run has taken is an answer.
 lock_kept() {
   local _
@@ -2131,8 +2197,9 @@ lock_kept() {
 # acquire_lock — the lock directory, holding this process's PID. A lock whose
 # PID names no running process (a run killed outright), or one with no PID older
 # than LOCK_EMPTY_STALE_SECONDS (a run killed between mkdir and writing its
-# PID), is broken; a lock directory holding anything else is not this script's
-# and is refused. What a killed run left moved aside is removed first.
+# PID), is broken; a lock directory holding anything else, or a `pid` that is not
+# a PID file (read_pid), is not this script's and is refused. What a killed run
+# left moved aside is removed first.
 acquire_lock() {
   local tries n=0 entries pid msg stale mt age
   lock="$claude/.onboarding.json.lock"
@@ -2140,21 +2207,27 @@ acquire_lock() {
   [[ "$tries" =~ ^[1-9][0-9]{0,2}$ ]] || tries=50
   sweep_asides
   while :; do
-    if mkdir "$lock" 2>/dev/null && claim_lock; then
-      locked=1
-      return 0
-    fi
-    if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -d "$lock" ]; }; then
+    if mkdir "$lock" 2>/dev/null && claim_lock; then return 0; fi
+    # A holder can release the lock at any point of this look: each test is true
+    # of what is there, and a listing that fails is not the end of the run.
+    if [ -L "$lock" ] || [ -f "$lock" ] || [ -p "$lock" ] || [ -S "$lock" ] || [ -b "$lock" ] || [ -c "$lock" ]; then
       refuse "$(clean "$lock") exists and is not a lock directory — nothing was recorded. Remove it (not the record) once you have checked what it is, and choose again"
     fi
     # (Gone again already — released, or moved aside by another waiter — and
     # the next round's mkdir decides; every round counts towards the limit.)
-    entries="$(find "$lock" -mindepth 1 -maxdepth 1 -print 2>/dev/null | sed 's#^.*/##' | LC_ALL=C sort | tr '\n' ' ')"
+    entries="$(find "$lock" -mindepth 1 -maxdepth 1 -print 2>/dev/null | sed 's#^.*/##' | LC_ALL=C sort | tr '\n' ' ')" \
+      || entries="?"  # not listed: gone, or unreadable; no listed name reads so
     case "$entries" in
-      ''|'pid ') ;;
+      ''|'pid '|'?') ;;
       *) refuse "$(clean "$lock") holds files this script never writes ($(san "$entries")) — it is not a lock an onboarding made; nothing was recorded. Check it, remove that directory (not the record), and choose again" ;;
     esac
-    pid="$(cat "$lock/pid" 2>/dev/null || true)"
+    read_pid "$lock"
+    pid="$PID_READ"
+    # This run's claim, at the name after claim_lock had given up on it.
+    if [ "$locked" -eq 1 ] && [ "$pid" = "$$" ]; then return 0; fi
+    if [ "$pid" = "?" ]; then
+      refuse "$(clean "$lock")/pid is not a PID file this script writes (a link, not a plain file, or too long) — it is not a lock an onboarding made; nothing was recorded. Check it, remove that directory (not the record), and choose again"
+    fi
     stale=""
     if [ ! -d "$lock" ]; then
       :
@@ -2182,6 +2255,16 @@ acquire_lock() {
       refuse "another onboarding holds $(clean "$lock")${pid:+ (process $(san "$pid"))} — nothing was recorded. If none is running, remove that directory (not the record) and choose again"
     fi
     sleep 0.1
+  done
+}
+
+# judged_files — the bytes of the record and of gate.json as they stand, one
+# line each (`-` for none), for set-rung to tell that neither changed between
+# its judging and its rename.
+judged_files() {
+  local f
+  for f in "$record" "$claude/gate.json"; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then cksum <"$f" || return 1; else echo -; fi
   done
 }
 
@@ -2388,14 +2471,19 @@ if [ "$cmd" = check ]; then
 fi
 
 # ---- set-rung: under the lock, from here to the rename ---------------------
-# The lock is a directory (mkdir is atomic everywhere), held from before the
-# record is read until after it is renamed into place, so two onboardings
-# cannot both pass the floor on the same old record and the last rename win.
+# The lock is a directory (mkdir is atomic everywhere), taken before the record
+# is read and released after it is renamed into place. A waiter can move a live
+# lock aside by mistake (break_stale_lock), and another run can then record
+# meanwhile; so what was judged is noted here and compared again before the
+# rename, and two onboardings do not both pass the floor on the same old record
+# and the last rename win — except where the other run's move or write lands
+# after those checks and before the rename (unenforced).
 if [ ! -d "$claude" ]; then
   mkdir "$claude" || refuse "cannot create $(clean "$claude")"
   created_claude=1
 fi
 acquire_lock
+judged="$(judged_files)" || refuse "cannot read $(clean "$record") and .claude/gate.json to note what is judged — nothing was recorded"
 
 judge
 decide
@@ -2467,8 +2555,10 @@ hook_log_event_checked context onboard-record "$repo" "$RECORD_REL" \
   "record.sh set-rung" \
   || refuse "the evidence log ($(clean "$REAL_HOME")/.claude/gate-log.jsonl) cannot take the entry for this record — nothing was recorded"
 
-# The lock is checked last — after the entry, immediately before the rename — so
-# nothing slow sits between "still held" and the rename that needs it.
+# What was judged, then the lock, are checked last — after the entry, the lock
+# immediately before the rename — so nothing slow sits between those checks and
+# the rename that needs them.
+[ "$(judged_files)" = "$judged" ] || refuse "$(clean "$record") or .claude/gate.json changed while this run held the lock — nothing was recorded (its evidence entry was already written); choose again"
 lock_kept || refuse "the lock $(clean "$lock") was taken over while this run held it — nothing was recorded (its evidence entry was already written); choose again"
 mv -f "$tmp" "$record" || refuse "cannot write $(clean "$record") — nothing was recorded (its evidence entry was already written)"
 tmp=""

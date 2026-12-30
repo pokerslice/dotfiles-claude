@@ -442,7 +442,9 @@ no_strays() {
     : >"$first/holds.go"
     st=0; wait "$first_pid" || st=$?
     [ "$st" -eq 1 ] || { cat "$first/out" >&2; return 1; }
-    grep -q 'was taken over' "$first/out"
+    # The late run has recorded by now, which the holder sees before it looks
+    # at its lock.
+    grep -q 'changed while this run held the lock' "$first/out"
     no_strays
   done
 }
@@ -532,4 +534,262 @@ mv_then() {
   [ "$status" -eq 1 ]
   [ -d "$lk/pid" ]
   [ -z "$(find "$TARGET/.claude" -name '*.stale.*')" ]
+}
+
+# The caller's options, the PID a run believes is its own, the PID file it
+# reads, and the record another run wrote while this one's lock was away.
+
+# gone_pid — the PID of a process that has ended, in DEAD.
+gone_pid() {
+  sh -c 'exit 0' &
+  DEAD=$!
+  wait "$DEAD" || true
+}
+
+@test "hardening (supporting, proves no scenario): R-1 CR-1 no option of the caller's stops, empties or widens what set-rung does — the choice is recorded and the leftovers are removed" {
+  spec_log_needed
+  mk_target
+  local sh case_ setting how aside DEAD env_file="${BATS_TEST_TMPDIR}/caller-env"
+  gone_pid
+  aside="$TARGET/.claude/.onboarding.json.lock.stale.$DEAD.7"
+  # how|leftover|setting: a BASH_ENV file (bash 3.2 and 5) or an exported
+  # variable; with no leftover an expansion matches nothing, with one it must
+  # still find it.
+  for sh in bash /bin/bash; do
+    for case_ in "file|no|shopt -s failglob" "file|yes|shopt -s failglob" \
+                 "file|no|shopt -s nullglob" "file|yes|set -f" "file|yes|GLOBIGNORE='*'" \
+                 "file|yes|shopt -s nocaseglob dotglob extglob nocasematch" "file|no|set -C" \
+                 "env|no|BASHOPTS=failglob" "env|yes|SHELLOPTS=noglob" "env|no|SHELLOPTS=noclobber"; do
+      IFS='|' read -r how aside_wanted setting <<<"$case_"
+      rm -f "$(rec_file)"
+      if [ "$aside_wanted" = yes ]; then
+        mkdir -p "$aside"
+        printf '%s\n' "$DEAD" >"$aside/pid"
+      fi
+      if [ "$how" = file ]; then
+        printf '%s\n' "$setting" >"$env_file"
+        run env BASH_ENV="$env_file" "$sh" "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated
+      else
+        run env "$setting" "$sh" "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated
+      fi
+      [ "$status" -eq 0 ] && [ "$(jq -r '.governance.rung' "$(rec_file)")" = ungated ] \
+        || { echo "$sh, $case_: exit $status: $output" >&2; return 1; }
+      no_strays || { echo "$sh, $case_" >&2; return 1; }
+    done
+    # A command in other letters is not one of the commands.
+    printf 'shopt -s nocasematch\n' >"$env_file"
+    rm -f "$(rec_file)"
+    run env BASH_ENV="$env_file" "$sh" "$RECORD_SH" CHECK --repo "$TARGET" --rung ungated
+    [ "$status" -eq 2 ] && [ ! -e "$(rec_file)" ] || { echo "$sh: CHECK: exit $status: $output" >&2; return 1; }
+  done
+}
+
+# paused_record FROM TO — a copy of the harness at $FX whose record.sh reads TO
+# where it reads FROM, to stop a run between two builtins, where no shim can.
+paused_record() {
+  obr_fixture
+  local src
+  src="$(cat "$RECORD_SH")"
+  [[ "$src" == *"$1"* ]] || { echo "record.sh no longer reads: $1" >&2; return 1; }
+  # Not ${src//.../"$2"}: bash 3.2 keeps those quotes in the result.
+  printf '%s\n' "${src%%"$1"*}$2${src#*"$1"}" >"$FX/scripts/onboard/record.sh"
+}
+
+# pause_script DIR NAME — DIR/pause.sh, which stops its caller as stop_at does.
+pause_script() {
+  mkdir -p "$1"
+  printf '%s\n' "$(stop_at "$1" "$2")" >"$1/pause.sh"
+}
+
+# shim_look DIR — DIR/bin/find stops the run when it looks into the lock.
+shim_look() {
+  mkdir -p "$1/bin"
+  {
+    printf '#!/bin/sh\n'
+    printf 'case "$1" in */.onboarding.json.lock) %s ;; esac\n' "$(stop_at "$1" looking)"
+    printf 'exec "%s" "$@"\n' "$(command -v find)"
+  } >"$1/bin/find"
+  chmod +x "$1/bin/find"
+}
+
+# The claim's write, as record.sh spells it.
+CLAIM_WRITE='printf '\''%s\n'\'' "$$" >"$lock/pid"'
+
+@test "hardening (supporting, proves no scenario): SR-1 a run whose PID went to a file the lock no longer holds does not believe it holds the lock — it waits, and records nothing twice" {
+  spec_log_needed
+  mk_target
+  local lk="$TARGET/.claude/.onboarding.json.lock" a="${BATS_TEST_TMPDIR}/a" b="${BATS_TEST_TMPDIR}/b"
+  local a_pid b_pid st=0
+  # A is stopped with its PID file created and not yet written ...
+  pause_script "$a" created
+  paused_record "$CLAIM_WRITE" "{ sh '$a/pause.sh'; printf '%s\n' \"\$\$\"; } >\"\$lock/pid\""
+  shim_look "$a"
+  : >"$a/looking.go"
+  shim_holder "$b"
+  PATH="$a/bin:$PATH" ONBOARD_RECORD_LOCK_TRIES=200 bash "$FX/scripts/onboard/record.sh" \
+    set-rung --repo "$TARGET" --rung ungated >"$a/out" 2>&1 </dev/null 3>&- &
+  a_pid=$!
+  reached "$a/created" "$a_pid"
+  [ -f "$lk/pid" ] && [ ! -s "$lk/pid" ]
+  # ... for long enough that B judges the lock stale, breaks it and takes it.
+  touch -t 200001010000 "$lk"
+  start_run "$b"; b_pid=$RUN_PID
+  reached "$b/holds" "$b_pid"
+  [ "$(cat "$lk/pid")" = "$b_pid" ]
+  : >"$a/created.go"
+  reached "$a/looking" "$a_pid"
+  : >"$b/holds.go"
+  wait "$b_pid" || { cat "$b/out" >&2; return 1; }
+  wait "$a_pid" || st=$?
+  [ "$st" -eq 0 ] || { cat "$a/out" >&2; return 1; }
+  grep -q 'already recorded' "$a/out"
+  [ "$(jq -r '.governance.rung' "$(rec_file)")" = ungated ]
+  no_strays
+}
+
+@test "hardening (supporting, proves no scenario): SR-1 a claim moved aside before the run read it back, and then given back, is that run's — it goes on and records" {
+  spec_log_needed
+  mk_target
+  local lk="$TARGET/.claude/.onboarding.json.lock" a="${BATS_TEST_TMPDIR}/a" a_pid st=0
+  pause_script "$a" written
+  paused_record "$CLAIM_WRITE" "$CLAIM_WRITE && sh '$a/pause.sh'"
+  shim_look "$a"
+  PATH="$a/bin:$PATH" ONBOARD_RECORD_LOCK_TRIES=3 bash "$FX/scripts/onboard/record.sh" \
+    set-rung --repo "$TARGET" --rung ungated >"$a/out" 2>&1 </dev/null 3>&- &
+  a_pid=$!
+  reached "$a/written" "$a_pid"
+  [ "$(cat "$lk/pid")" = "$a_pid" ]
+  # A breaker moves the live lock aside, and a third run makes its directory.
+  mv "$lk" "$lk.stale.$$.1"
+  mkdir "$lk"
+  : >"$a/written.go"
+  reached "$a/looking" "$a_pid"
+  [ -e "$a/looking" ] || { cat "$a/out" >&2; return 1; }
+  perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' "$lk.stale.$$.1" "$lk"
+  : >"$a/looking.go"
+  wait "$a_pid" || st=$?
+  [ "$st" -eq 0 ] || { cat "$a/out" >&2; return 1; }
+  [ "$(jq -r '.governance.rung' "$(rec_file)")" = ungated ]
+  no_strays
+}
+
+@test "hardening (supporting, proves no scenario): SR-1 a lock its holder releases while a waiting run looks into it does not end that run — it takes the lock and records" {
+  mk_target
+  local lk="$TARGET/.claude/.onboarding.json.lock" w="${BATS_TEST_TMPDIR}/w" pid st=0
+  # Held by a live process (this one) until the waiter is about to look.
+  mkdir -p "$lk"
+  printf '%s\n' "$$" >"$lk/pid"
+  shim_look "$w"
+  start_run "$w"; pid=$RUN_PID
+  reached "$w/looking" "$pid"
+  rm -f "$lk/pid"
+  rmdir "$lk"
+  : >"$w/looking.go"
+  wait "$pid" || st=$?
+  [ "$st" -eq 0 ] || { echo "exit $st" >&2; cat "$w/out" >&2; return 1; }
+  [ "$(jq -r '.governance.rung' "$(rec_file)")" = ungated ]
+  no_strays
+}
+
+@test "hardening (supporting, proves no scenario): SR-2 a run whose lock was away does not overwrite what was written meanwhile — a record another run wrote, or a changed gate.json" {
+  spec_log_needed
+  mk_target
+  local lk DEAD late first late_pid first_pid st=0 theirs
+  late_holds_aside
+  # Another run takes the free name, records and releases.
+  choose ungated
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  theirs="$(cksum <"$(rec_file)")"
+  : >"$late/at_back.go"
+  wait "$late_pid" || true
+  [ "$(cat "$lk/pid")" = "$first_pid" ]
+  sleep 1
+  : >"$first/holds.go"
+  wait "$first_pid" || st=$?
+  [ "$st" -eq 1 ] || { cat "$first/out" >&2; return 1; }
+  grep -q 'changed while this run held the lock' "$first/out"
+  [ "$(cksum <"$(rec_file)")" = "$theirs" ]
+  no_strays
+  # The declaration alone: it moves while a run holds the lock.
+  rm -f "$(rec_file)"
+  local held="${BATS_TEST_TMPDIR}/held"
+  shim_holder "$held"
+  start_run "$held"; first_pid=$RUN_PID
+  reached "$held/holds" "$first_pid"
+  declare_posture adopting
+  : >"$held/holds.go"
+  st=0; wait "$first_pid" || st=$?
+  [ "$st" -eq 1 ] || { cat "$held/out" >&2; return 1; }
+  grep -q 'changed while this run held the lock' "$held/out"
+  [ ! -e "$(rec_file)" ]
+  no_strays
+}
+
+@test "hardening (supporting, proves no scenario): SR-3 a planted PID that is a link, a FIFO or too long is refused — never followed, never waited on, never broken" {
+  mk_target
+  local lk="$TARGET/.claude/.onboarding.json.lock" out="${BATS_TEST_TMPDIR}/outside" kind DEAD
+  gone_pid
+  printf 'SECRET-LINE-ONE\n' >"$out"
+  for kind in link zero fifo long; do
+    rm -rf "$lk"
+    mkdir -p "$lk"
+    case "$kind" in
+      link) ln -s "$out" "$lk/pid" ;;
+      zero) ln -s /dev/zero "$lk/pid" ;;
+      fifo) mkfifo "$lk/pid" ;;
+      long) { printf '%s\n' "$DEAD"; printf 'x%.0s' 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2; } >"$lk/pid" ;;
+    esac
+    ONBOARD_RECORD_LOCK_TRIES=3 run_bounded 30 bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated
+    [ "$status" -eq 1 ] || { echo "$kind: exit $status: $output" >&2; return 1; }
+    grep -q 'not a PID file this script writes' <<<"$output" || { echo "$kind: $output" >&2; return 1; }
+    ! grep -q 'SECRET' <<<"$output" || return 1
+    [ -e "$lk/pid" ] || [ -L "$lk/pid" ]
+    [ ! -e "$(rec_file)" ]
+    [ -z "$(find "$TARGET/.claude" -name '*.stale.*')" ]
+  done
+}
+
+@test "hardening (supporting, proves no scenario): SR-3 a PID file that becomes a FIFO while a run breaks the lock, or holds it, hangs nothing" {
+  spec_log_needed
+  mk_target
+  local lk DEAD swap="${BATS_TEST_TMPDIR}/swap" held="${BATS_TEST_TMPDIR}/held" pid st=0
+  # Between the judging of a dead run's lock and the look at what was moved.
+  dead_lock
+  mv_then "$swap" 'rm -f "$to/pid"; mkfifo "$to/pid"'
+  run_bounded 30 env PATH="$swap/bin:$PATH" bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ] || { echo "$status: $output" >&2; return 1; }
+  no_strays
+  # Under a run that holds the lock: its last look, and its clean-up.
+  rm -f "$(rec_file)"
+  shim_holder "$held"
+  start_run "$held"; pid=$RUN_PID
+  reached "$held/holds" "$pid"
+  rm -f "$lk/pid"
+  mkfifo "$lk/pid"
+  : >"$held/holds.go"
+  reached "$held/ended" "$pid"
+  if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid"; echo "the run that holds the lock hangs" >&2; return 1; fi
+  wait "$pid" || st=$?
+  [ "$st" -eq 1 ] || { cat "$held/out" >&2; return 1; }
+  grep -q 'was taken over' "$held/out"
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): R38 a run signalled while it removes a lock it has judged stale puts no empty lock back" {
+  mk_target
+  local lk DEAD sig="${BATS_TEST_TMPDIR}/signalled"
+  dead_lock
+  mkdir -p "$sig/bin"
+  {
+    printf '#!/bin/sh\n'
+    printf 'case "$*" in *.onboarding.json.lock.stale.*/pid) [ -e "%s/once" ] || { : >"%s/once"; "%s" "$@"; kill -TERM "$PPID"; exit 0; } ;; esac\n' \
+      "$sig" "$sig" "$(command -v rm)"
+    printf 'exec "%s" "$@"\n' "$(command -v rm)"
+  } >"$sig/bin/rm"
+  chmod +x "$sig/bin/rm"
+  run env PATH="$sig/bin:$PATH" bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 143 ] || { echo "$status: $output" >&2; return 1; }
+  [ -e "$sig/once" ]
+  [ ! -e "$lk" ] || { ls -AR "$lk" >&2; return 1; }
+  no_strays
 }
