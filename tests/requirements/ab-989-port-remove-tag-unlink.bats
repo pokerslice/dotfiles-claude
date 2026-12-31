@@ -1129,6 +1129,10 @@ gh_unread_lists() {
     export STUB_ISSUE="5 {\"data\":{\"repository\":{\"issue\":{$issue}}}}"
     gh_refuses "not an issue with its Predecessor links" _adapter_unlink_items 4 5 Predecessor || { echo "$issue"; return 1; }
   done
+  # Two documents are not one answer, though the first holds the link.
+  issue="{\"data\":{\"repository\":{\"issue\":{$own,\"blockedBy\":{\"totalCount\":1,\"nodes\":[{\"id\":\"I_4\",\"number\":4,\"repository\":{\"nameWithOwner\":\"o/r\"}}]}}}}}"
+  export STUB_ISSUE="5 $issue{}"
+  gh_refuses "not an issue with its Predecessor links" _adapter_unlink_items 4 5 Predecessor
 }
 
 @test "REQ-509: github — an order link to an issue in another repository is answered with a null number, never as this repository's" {
@@ -1240,6 +1244,8 @@ JSON
   for body in EMPTY BLANK 'not json' '{}' '{"data":{"repository":{"issue":null}}}' '{"data":{"repository":{"issue":{"id":7}}}}'; do
     export STUB_ISSUE="4 $body"
     gh_refuses "not one issue with an id" _adapter_link_items 4 5 Parent || { echo "$body"; return 1; }
+    # Satisfies looks up the issue's Project item: the same rule.
+    gh_refuses "not one issue with an id" _adapter_link_items 4 5 Satisfies || { echo "Satisfies: $body"; return 1; }
   done
   # A missing issue is GitHub's own error, and still DECLINED.
   gh_live _adapter_link_items 404 5 Parent

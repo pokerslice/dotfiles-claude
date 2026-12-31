@@ -76,7 +76,7 @@ printf 'gh %s\n' "${argv//$'\n'/ }" >>"$STUB_LOG"
 case "$argv" in
   "auth status"|"issue comment "*) exit 0 ;;
   "api graphql "*mutation*) echo '{"data":{}}' ;;
-  "api graphql "*) printf '{"data":{"repository":{"issue":{"id":"I_%s","parent":null,"projectItems":{"nodes":[{"id":"PVTI_%s","project":{"id":"PVT_order"},"fieldValueByName":null}]}}}}}\n' "$o/$r#$n" "$o/$r#$n" ;;
+  "api graphql "*) printf '{"data":{"repository":{"issue":{"id":"I_%s","repository":{"nameWithOwner":"%s"},"parent":null,"blockedBy":{"totalCount":0,"nodes":[]},"blocking":{"totalCount":0,"nodes":[]},"projectItems":{"nodes":[{"id":"PVTI_%s","project":{"id":"PVT_order"},"fieldValueByName":null}]}}}}}\n' "$o/$r#$n" "$o/$r" "$o/$r#$n" ;;
   *) echo "unexpected gh call: $argv" >&2; exit 1 ;;
 esac
 SH
