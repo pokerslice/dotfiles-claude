@@ -118,8 +118,8 @@ MSG
   # Only the note is in the way: the steps above would not change it.
   [ -n "$doubted" ] && within "$new" "$doubted" && cat >&2 <<'MSG'
   If that changes nothing: the server has or had a branch such as Main, which overwrote origin/main here.
-                  Read it again, then update main:
-                  git update-ref -d refs/remotes/origin/main && git fetch origin main
+                  Run this, then the steps above again:
+                  git fetch origin main && git update-ref -d refs/remotes/origin/main && git update-ref refs/remotes/origin/main FETCH_HEAD
 MSG
   exit 1
 done

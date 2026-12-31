@@ -80,6 +80,8 @@ server_set() {
 # together what a fetch of Main does where the two are one file.
 told() { printf "$ZERO %s\n" "$@" | scripts/git-hooks/reference-transaction prepared; }
 unseen() { git -c core.hooksPath=/dev/null update-ref refs/remotes/origin/main "$1"; }
+# The command a refusal prints for an origin/main in doubt, read from its output.
+way_out() { sed -n 's/^ *\(git .* refs\/remotes\/origin\/main.*\)/\1/p' <<<"$1"; }
 
 # Commands that put work on local main. Run without the hooks each must move it
 # (else the row proves nothing); with the hooks none may.
@@ -605,7 +607,7 @@ $ZERO $FEATURE refs/heads/main"
 }
 
 @test "REQ-480: a server's main that is in doubt is believed again by the printed way out" {
-  local plain way
+  local plain way other
   run told "$FEATURE refs/heads/main"
   [ "$status" -eq 1 ]
   plain="${output#*BLOCKED:}" # what stands before it is not ours
@@ -618,8 +620,9 @@ $ZERO $FEATURE refs/heads/main"
   git fetch -q origin main # git has nothing to write, so the doubt stays
   run git merge -q --ff-only origin/main
   [ "$status" -ne 0 ]
-  way="$(sed -n 's/^ *\(git update-ref -d .*\)/\1/p' <<<"$output")"
-  [ "$way" = 'git update-ref -d refs/remotes/origin/main && git fetch origin main' ]
+  way="$(way_out "$output")"
+  # Fetch first: the next two tests hold what a failed fetch must leave.
+  [ "$way" = 'git fetch origin main && git update-ref -d refs/remotes/origin/main && git update-ref refs/remotes/origin/main FETCH_HEAD' ]
   # The rest of the message is unchanged, and other work gets only that.
   run told "$FEATURE refs/heads/main"
   [[ "${output#*BLOCKED:}" == "$plain"$'\n'*"such as Main"* ]] || return 1
@@ -639,17 +642,72 @@ $ZERO $FEATURE refs/heads/main"
   git switch -q main
   git merge -q --ff-only origin/main || { git stash -q && bash -c "$way" && git merge -q --ff-only origin/main; }
   [ "$(local_main)" = "$FEATURE" ]
-  # Where the server's main is not that commit, the way out does not let it in.
+  # Where the server's main is another commit, main can move to that one only.
   git reset -q --hard "$SEED"
-  server_set main "$SEED"
+  other="$(git commit-tree -p "$SEED" -m other "$SEED^{tree}")"
+  git push -q origin "$other:refs/heads/other"
+  server_set main "$other"
   unseen "$SEED"
   told "$FEATURE refs/remotes/origin/Main"
   unseen "$FEATURE"
   bash -c "$way"
-  [ "$(git rev-parse refs/remotes/origin/main)" = "$SEED" ]
+  [ "$(git rev-parse refs/remotes/origin/main)" = "$other" ]
   run git update-ref refs/heads/main "$FEATURE"
   [ "$status" -ne 0 ]
   [ "$(local_main)" = "$SEED" ]
+  git merge -q --ff-only origin/main
+  [ "$(local_main)" = "$other" ]
+}
+
+@test "REQ-480: the printed way out opens nothing when the server cannot be reached" {
+  local way work
+  told "$FEATURE refs/remotes/origin/Main"
+  unseen "$FEATURE"
+  run told "$FEATURE refs/heads/main"
+  way="$(way_out "$output")"
+  [ -n "$way" ]
+  mv "$SERVER" "$SERVER.away"
+  run bash -c "$way"
+  [ "$status" -ne 0 ]
+  work="$(git commit-tree -p "$SEED" -m work "$FEATURE^{tree}")"
+  run git update-ref refs/heads/main "$work"
+  [ "$status" -ne 0 ]
+  [ "$(local_main)" = "$SEED" ]
+}
+
+@test "REQ-480: a main at the value in doubt cannot return to it after an unreachable server and a wind-back" {
+  local way
+  told "$FEATURE refs/remotes/origin/Main"
+  unseen "$FEATURE"
+  run told "$FEATURE refs/heads/main"
+  way="$(way_out "$output")"
+  [ -n "$way" ]
+  git -c core.hooksPath=/dev/null update-ref refs/heads/main "$FEATURE"
+  mv "$SERVER" "$SERVER.away"
+  run bash -c "$way"
+  [ "$status" -ne 0 ]
+  git update-ref refs/heads/main "$SEED"
+  run git update-ref refs/heads/main "$FEATURE"
+  [ "$status" -ne 0 ]
+  [ "$(local_main)" = "$SEED" ]
+}
+
+@test "REQ-480: the printed way out works in a clone with no local main" {
+  local way
+  git switch -q feature
+  git branch -q -D main
+  server_set main "$FEATURE"
+  told "$FEATURE refs/remotes/origin/Main"
+  unseen "$FEATURE"
+  run git fetch . origin/main:main
+  [ "$status" -ne 0 ]
+  way="$(way_out "$output")"
+  [ -n "$way" ]
+  run git show-ref --verify refs/heads/main
+  [ "$status" -ne 0 ]
+  bash -c "$way"
+  git fetch -q . origin/main:main
+  [ "$(local_main)" = "$FEATURE" ]
 }
 
 @test "REQ-480: a linked worktree is guarded too" {
