@@ -388,6 +388,122 @@ assert_refused_as_undeterminable() {
   grep -qF "$REL_B" <<<"$GATE_OUT" || { echo "$REL_B is not announced"; show_gate; return 1; }
 }
 
+# --- the scenarios in a clone whose origin/HEAD is stale (AB#1160) ------------
+#
+# git sets a clone's origin/HEAD when it clones, and a later fetch leaves it
+# alone when origin's default branch changes. The merge is then still a governed
+# merge onto origin's default branch. The change being integrated here moves the
+# gate's own file, so the branch it is run from no longer holds it.
+
+# origin renames its default branch; the clone fetches and prunes. A git that
+# does not move origin/HEAD (before 2.48, or with followRemoteHEAD=never, which
+# makes a newer one behave so here) leaves it naming the branch that is gone.
+origin_renames_its_default_branch() {
+  g -C "$WS" config remote.origin.followRemoteHEAD never
+  g -C "$ORIGIN" branch -m main trunk
+  g -C "$WS" fetch -q --prune origin
+  [ "$(g -C "$WS" symbolic-ref refs/remotes/origin/HEAD)" = refs/remotes/origin/main ]
+  ! g -C "$WS" rev-parse -q --verify refs/remotes/origin/main >/dev/null || return 1
+  g -C "$WS" cat-file -e "refs/remotes/origin/trunk:home/hooks/gate-runtime-currency.sh"
+}
+
+# The clone was made while origin's default branch was `master`, from before the
+# harness had a gate; origin's default is `main` now and `master` is still there.
+origin_head_names_a_former_default_branch() {
+  local old="$PARENT/former"
+  git clone -q "$ORIGIN" "$old"
+  g -C "$old" checkout -q -b master
+  g -C "$old" rm -q home/hooks/gate-runtime-currency.sh
+  g -C "$old" commit -q -m "as it was before the gate"
+  g -C "$old" push -q origin master
+  g -C "$WS" fetch -q origin
+  g -C "$WS" remote set-head origin master >/dev/null
+  [ "$(g -C "$ORIGIN" symbolic-ref HEAD)" = refs/heads/main ]
+  ! g -C "$WS" cat-file -e "refs/remotes/origin/master:home/hooks/gate-runtime-currency.sh" 2>/dev/null || return 1
+  g -C "$WS" cat-file -e "refs/remotes/origin/main:home/hooks/gate-runtime-currency.sh"
+}
+
+check_out_a_change_that_moves_the_gate() {
+  g -C "$WS" checkout -q -b feat/rename-the-gate
+  g -C "$WS" mv home/hooks/gate-runtime-currency.sh home/hooks/gate-release.sh
+  g -C "$WS" commit -q -m "rename the gate"
+  ! g -C "$WS" cat-file -e "HEAD:home/hooks/gate-runtime-currency.sh" 2>/dev/null || return 1
+}
+
+change_an_installed_file() {
+  local f="$REL_DIR/home/hooks/guard-default-branch.sh"
+  chmod u+w "$f"; printf '\n# not what was released\n' >>"$f"; chmod u-w "$f"
+}
+
+# @verifies REQ-1032
+@test "REQ-1032: A runtime that matches its declared release merges, wherever the merge is run from - has moved past, a clone with a stale origin/HEAD" {
+  rollout "$REL_A"
+  move_default_branch_past_release "$WS"
+  origin_renames_its_default_branch
+  [ "$(g -C "$WS" rev-parse refs/remotes/origin/trunk)" != "$(release_commit)" ]
+  check_out_a_change_that_moves_the_gate
+  integrate "$WS"
+  assert_proceeds
+  # because it matched, not because the clone was taken for no harness checkout
+  grep -qF 'release in effect' <<<"$GATE_OUT" || { show_gate; return 1; }
+}
+
+# @verifies REQ-1032
+@test "REQ-1032: A runtime that differs from its declared release is refused - origin/HEAD is left naming a default branch that was renamed" {
+  rollout "$REL_A"
+  origin_renames_its_default_branch
+  check_out_a_change_that_moves_the_gate
+  integrate "$WS"
+  assert_proceeds
+  change_an_installed_file
+  integrate "$WS"
+  assert_refused
+  reason_has 'guard-default-branch\.sh'
+}
+
+# @verifies REQ-1032
+@test "REQ-1032: A runtime that differs from its declared release is refused - origin/HEAD is left naming a former default branch that holds no gate" {
+  rollout "$REL_A"
+  origin_head_names_a_former_default_branch
+  check_out_a_change_that_moves_the_gate
+  integrate "$WS"
+  assert_proceeds
+  change_an_installed_file
+  integrate "$WS"
+  assert_refused
+  reason_has 'guard-default-branch\.sh'
+}
+
+# @verifies REQ-1032
+@test "REQ-1032: A machine with no declared release is refused - merged from a clone with a stale origin/HEAD" {
+  rollout "$REL_A"
+  origin_renames_its_default_branch
+  check_out_a_change_that_moves_the_gate
+  integrate "$WS"
+  assert_proceeds
+  # The gate stays startable: its link leads straight to the release's copy.
+  rm -f "$CLAUDE_DIR/hooks"
+  ln -s "$REL_DIR/home/hooks" "$CLAUDE_DIR/hooks"
+  rm -f "$STORE/current"
+  integrate "$WS"
+  assert_refused_for_no_declared_release
+  reason_has 'no release is declared for this machine'
+}
+
+# @verifies REQ-1032
+@test "REQ-1032: A match that cannot be determined is refused - merged from a clone with a stale origin/HEAD" {
+  rollout "$REL_A"
+  origin_renames_its_default_branch
+  check_out_a_change_that_moves_the_gate
+  integrate "$WS"
+  assert_proceeds
+  chmod u+w "$REL_DIR/.release.json"
+  printf '{"schema": "harness-rel' >"$REL_DIR/.release.json"
+  chmod 444 "$REL_DIR/.release.json"
+  integrate "$WS"
+  assert_refused_as_undeterminable
+}
+
 # --- hardening: beyond the scenarios (the implementer's, AB#1041) --------------
 
 # The installed gate under bash $1, from directory $2 (sets what integrate sets).
@@ -986,12 +1102,18 @@ assert_bypassed_once() {  # assert_bypassed_once <the Operator's reason>
 # --- hardening: a jq that does not run, a file that does not parse, a listing
 # that is not whole (AB#1041) ---------------------------------------------------
 
-# The installed gate on the raw input $1, with the PATH $2 (default: this one),
-# under a deadline of 3 s. Sets what integrate sets. fd 3 is bats' own: a hung
-# tool must not hold it.
-gate_raw() {
+# The installed gate on the raw input $1, with the PATH $2 (default: this one).
+# Sets what integrate sets. fd 3 is bats' own: a hung tool must not hold it.
+# It runs under the gate's own full limit, 30 s: a verdict that does not come
+# from the deadline is not to be cut off by a short one. A test of a hang or a
+# cut-off asks for less:
+# HOOK_DEADLINE_SECS=3, or 6 where what it asserts needs the gate to get past
+# its first steps (to the authorization, git or the hash tool) before the cut.
+gate_raw() {  # gate_raw <raw input> [PATH] [NAME=VALUE...]
+  local input="$1" path="${2:-$PATH}"
+  shift; [ "$#" -eq 0 ] || shift
   GATE_STATUS=0
-  ( cd "$WS" && printf '%s' "$1" | env -u CLAUDE_HARNESS_STORE HOOK_DEADLINE_SECS=3 PATH="${2:-$PATH}" \
+  ( cd "$WS" && printf '%s' "$input" | env -u CLAUDE_HARNESS_STORE HOOK_DEADLINE_SECS=30 "$@" PATH="$path" \
       "$HOME/.claude/hooks/gate-runtime-currency.sh" 3>&- ) \
     >"$PARENT/gate.out" 2>"$PARENT/gate.err" 3>&- || GATE_STATUS=$?
   GATE_OUT="$(cat "$PARENT/gate.out")"
@@ -1028,7 +1150,7 @@ jq_until() {
   nojq_path
   authorize 'merge without jq'
   cp "$HOME/.claude/gate-override.json" "$PARENT/authorization"
-  local input how path want log="$HOME/.claude/gate-log.jsonl"
+  local input how path want limit log="$HOME/.claude/gate-log.jsonl"
   input="$(payload "$INTEGRATE")"
   mkdir -p "$PARENT/fails" "$PARENT/hangs" "$PARENT/mute"
   printf '#!/bin/sh\nexit 127\n' >"$PARENT/fails/jq"
@@ -1036,15 +1158,15 @@ jq_until() {
   printf '#!/bin/sh\nexit 0\n' >"$PARENT/mute/jq"
   chmod +x "$PARENT"/fails/jq "$PARENT"/hangs/jq "$PARENT"/mute/jq
   for how in missing fails hangs mute; do
-    path="$PARENT/$how:$PATH"
+    path="$PARENT/$how:$PATH" limit=30
     case "$how" in
       missing) path="$NOJQ" want='jq is not on PATH' ;;
       fails) want="the jq at $PARENT/fails/jq does not run" ;;
-      hangs) want="the jq at $PARENT/hangs/jq did not answer within 3s" ;;
+      hangs) want="the jq at $PARENT/hangs/jq did not answer within 3s" limit=3 ;;
       mute) want='jq read no command from the tool call' ;;
     esac
     rm -f "$log"
-    gate_raw "$input" "$path"
+    gate_raw "$input" "$path" HOOK_DEADLINE_SECS="$limit"
     assert_refused || { echo "$how"; return 1; }
     [ -z "$GATE_OUT" ]
     grep -qF "$want" <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
@@ -1151,7 +1273,7 @@ ROWS
     for k in 2 "$total"; do
       jq_until "$k" 'exec sleep 40'
       began=$SECONDS
-      gate_raw "$input" "$PARENT/with:$later"
+      gate_raw "$input" "$PARENT/with:$later" HOOK_DEADLINE_SECS=3
       assert_refused || { echo "$b: jq hangs at call $k of $total"; return 1; }
       [ $((SECONDS - began)) -lt 20 ] || { echo "took $((SECONDS - began)) s"; return 1; }
       grep -qF 'could not be judged within 3s' <<<"$GATE_ERR" || { show_gate; return 1; }
@@ -1163,14 +1285,14 @@ ROWS
   gate_raw "$input" "$later"
   assert_refused
   jq_until "$(cat "$PARENT/calls")" 'exec sleep 40'
-  gate_raw "$input" "$later"
+  gate_raw "$input" "$later" HOOK_DEADLINE_SECS=3
   assert_refused
   chmod 555 "$REL_DIR/home/hooks/gate-forge-landing.sh"
   # and what hung does not go on once it is refused: the authorization the
   # Operator gives next is not spent when the tool returns
   mkdir -p "$PARENT/slow"
   printf '#!/bin/sh\nexec sleep 14\n' >"$PARENT/slow/git"; chmod +x "$PARENT/slow/git"
-  gate_raw "$input" "$PARENT/slow:$PATH"
+  gate_raw "$input" "$PARENT/slow:$PATH" HOOK_DEADLINE_SECS=3
   assert_refused
   authorize 'after the hang'
   cp "$HOME/.claude/gate-log.jsonl" "$PARENT/log"
@@ -1285,10 +1407,10 @@ runtime_restored() { chmod 555 "$REL_DIR/home/hooks/gate-forge-landing.sh"; }
     all_ended || { echo "$b jq"; return 1; }
     # in the comparison: the child's own deadline speaks, not the hook that waits
     : >"$PARENT/pids"
-    gate_piped "$input" "$PARENT/with:$PARENT/slow:$PATH"
+    gate_piped "$input" "$PARENT/with:$PARENT/slow:$PATH" HOOK_DEADLINE_SECS=6
     assert_refused || { echo "$b hash"; return 1; }
     [ "$GATE_SECS" -lt 15 ] || { echo "$b: the hash tool held an output open for $GATE_SECS s"; return 1; }
-    grep -qF 'the integrate could not be judged within 3s; refused' <<<"$GATE_ERR" || { show_gate; return 1; }
+    grep -qF 'the integrate could not be judged within 6s; refused' <<<"$GATE_ERR" || { show_gate; return 1; }
     all_ended || { echo "$b hash"; return 1; }
   done < <(both_bashes)
 }
@@ -1307,7 +1429,8 @@ runtime_restored() { chmod 555 "$REL_DIR/home/hooks/gate-forge-landing.sh"; }
     ln -sf "$b" "$PARENT/with/bash"
     for how in nolog nopgrep; do
       : >"$PARENT/pids"
-      gate_piped "$input" "$PARENT/with:$PARENT/$how:$PARENT/nojq:$PATH"
+      # the full limit: the jq probe is to fail, not to run out of time
+      gate_piped "$input" "$PARENT/with:$PARENT/$how:$PARENT/nojq:$PATH" HOOK_DEADLINE_SECS=30
       assert_refused || { echo "$b $how"; return 1; }
       [ "$GATE_SECS" -lt 15 ] || { echo "$b $how: took $GATE_SECS s"; return 1; }
       grep -qF "the jq at $PARENT/nojq/jq does not run" <<<"$GATE_ERR" || { show_gate; return 1; }
@@ -1652,6 +1775,464 @@ drop_object() {  # drop_object <repo> <rev>
   [ -z "$bad" ] || { echo "not judged: $bad"; return 1; }
 }
 
+# A repository whose origin/HEAD names origin/trunk and whose commit checked out
+# lacks the gate's file. MARKED is the commit that holds it, UNMARKED the one that
+# does not (AB#1160).
+trunk_repo() {  # trunk_repo <name> -- sets H, MARKED, UNMARKED
+  harness_looking_repo "$1"
+  MARKED="$(g -C "$H" rev-parse HEAD)"
+  g -C "$H" rm -q home/hooks/gate-runtime-currency.sh; g -C "$H" commit -q -m none
+  UNMARKED="$(g -C "$H" rev-parse HEAD)"
+  g -C "$H" update-ref refs/remotes/origin/trunk "$UNMARKED"
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
+}
+
+# A packed ref is found by its own spelling alone, on any disk.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): an origin/HEAD that names main in other letters, over a packed main, does not take a harness checkout out of the gate's scope" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo other-letters
+  g -C "$H" update-ref -d refs/remotes/origin/trunk
+  g -C "$H" update-ref refs/remotes/origin/main "$MARKED"
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/MAIN
+  g -C "$H" pack-refs --all
+  [ ! -e "$H/.git/refs/remotes/origin/main" ]
+  integrate "$H"
+  assert_refused
+  grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a repository with a main that lacks the gate's file, or only branches below the name main, is no harness checkout" {
+  rolled_out_and_merging
+  runtime_differs
+  local how
+  for how in main below below-no-origin-head; do
+    trunk_repo "none-$how"
+    case "$how" in
+      main) g -C "$H" update-ref refs/remotes/origin/main "$UNMARKED" ;;
+      *)    g -C "$H" update-ref refs/remotes/origin/main/topic "$UNMARKED" ;;
+    esac
+    if [ "$how" = below-no-origin-head ]; then
+      g -C "$H" symbolic-ref -d refs/remotes/origin/HEAD
+      g -C "$H" config init.defaultBranch trunk
+    fi
+    integrate "$H"
+    assert_proceeds || { echo "$how"; return 1; }
+    [ "$(decision)" = ask ]
+    ! grep -qF 'release in effect' <<<"$GATE_OUT" || { echo "$how"; show_gate; return 1; }
+  done
+}
+
+# origin/HEAD names a branch that is gone, so every branch of origin is read. A
+# repository that renamed its default branch is no harness checkout for that
+# alone; one with a branch git cannot read counts as one.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): where origin/HEAD names a branch that is gone, a repository without the gate's file is confirmed and one with an unreadable branch is judged" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo gone
+  g -C "$H" update-ref refs/remotes/origin/release "$UNMARKED"
+  g -C "$H" update-ref refs/remotes/origin/blob "$(echo x | g -C "$H" hash-object -w --stdin)"
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  integrate "$H"
+  assert_proceeds
+  [ "$(decision)" = ask ]
+  ! grep -qF 'release in effect' <<<"$GATE_OUT" || { show_gate; return 1; }
+  local how
+  for how in broken-ref missing-commit missing-tree; do
+    trunk_repo "gone-$how"
+    g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+    case "$how" in
+      broken-ref)     echo garbage >"$H/.git/refs/remotes/origin/other" ;;
+      missing-commit) printf '%040d\n' 1 >"$H/.git/refs/remotes/origin/other" ;;
+      missing-tree)
+        g -C "$H" update-ref refs/remotes/origin/other "$MARKED"
+        drop_object "$H" "$MARKED^{tree}" ;;
+    esac
+    integrate "$H"
+    assert_refused || { echo "$how"; return 1; }
+    grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
+  done
+}
+
+# The branches are read with diff-tree, on a repository the hook does not own.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): reading origin's branches starts none of the commands the repository's configuration names" {
+  rolled_out_and_merging
+  runtime_differs
+  printf '#!/bin/sh\necho ran >>"%s"\nexit 1\n' "$PARENT/STARTED" >"$PARENT/named"
+  chmod +x "$PARENT/named"
+  local how key
+  for how in whole partial; do
+    trunk_repo "read-$how"
+    g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+    g -C "$H" update-ref refs/remotes/origin/renamed "$MARKED"
+    for key in core.fsmonitor core.pager pager.diff-tree diff.external diff.x.command diff.x.textconv filter.x.clean; do
+      g -C "$H" config "$key" "$PARENT/named"
+    done
+    printf '* diff=x filter=x\n' >"$H/.git/info/attributes"
+    if [ "$how" = partial ]; then
+      g -C "$H" config core.repositoryformatversion 1
+      g -C "$H" config extensions.partialClone origin
+      g -C "$H" config remote.origin.promisor true
+      g -C "$H" config remote.origin.url "ext::$PARENT/named"
+      g -C "$H" config protocol.ext.allow always
+      drop_object "$H" "$MARKED^{tree}"
+      # the control: a plain git does start it
+      git -C "$H" ls-tree "$MARKED" >/dev/null 2>&1 || true
+      [ -s "$PARENT/STARTED" ] || { echo "the fixture fetches nothing"; return 1; }
+      rm -f "$PARENT/STARTED"
+    fi
+    integrate "$H"
+    assert_refused || { echo "$how"; return 1; }
+    grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
+    [ ! -e "$PARENT/STARTED" ] || { echo "$how: the gate started it"; return 1; }
+  done
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): an origin/main that git cannot read is judged also where origin/HEAD names another branch" {
+  rolled_out_and_merging
+  runtime_differs
+  local how
+  for how in broken-ref missing-tree; do
+    trunk_repo "unreadable-$how"
+    case "$how" in
+      broken-ref)
+        mkdir -p "$H/.git/refs/remotes/origin"; echo garbage >"$H/.git/refs/remotes/origin/main" ;;
+      missing-tree)
+        g -C "$H" update-ref refs/remotes/origin/main "$MARKED"
+        drop_object "$H" "$MARKED^{tree}" ;;
+    esac
+    integrate "$H"
+    assert_refused || { echo "$how"; return 1; }
+    grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
+  done
+}
+
+# The branches are read against the empty tree, which a SHA-256 repository names
+# by another id.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): where origin/HEAD names a branch that is gone, a SHA-256 repository is judged or confirmed by what its branches hold" {
+  rolled_out_and_merging
+  runtime_differs
+  export GIT_DEFAULT_HASH=sha256
+  trunk_repo sha256
+  unset GIT_DEFAULT_HASH
+  [ "$(g -C "$H" rev-parse --show-object-format)" = sha256 ]
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  integrate "$H"
+  assert_proceeds
+  [ "$(decision)" = ask ]
+  ! grep -qF 'release in effect' <<<"$GATE_OUT" || { show_gate; return 1; }
+  g -C "$H" update-ref refs/remotes/origin/renamed "$MARKED"
+  integrate "$H"
+  assert_refused
+  grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+# diff-tree says nothing about a repository without the gate's file by naming the
+# pairs it was given. Any other answer of a git confirms nothing.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a git whose diff-tree answers anything but the pairs it was given leaves the repository judged" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo odd-git
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  local real how answer
+  real="$(command -v git)"
+  mkdir -p "$PARENT/oddgit"
+  printf '#!/bin/sh\nPATH="%s:$PATH" exec "%s"\n' "$PARENT/oddgit" "$HOME/.claude/hooks/gate-runtime-currency.sh" \
+    >"$PARENT/gate-with"
+  chmod +x "$PARENT/gate-with"
+  # `cat` is the answer of a git that names each pair and finds nothing.
+  for how in pairs nothing failed more warned; do
+    case "$how" in
+      pairs)   answer='cat; exit 0' ;;
+      nothing) answer='cat >/dev/null; exit 0' ;;
+      failed)  answer='cat; exit 128' ;;
+      more)    answer='cat; echo more; exit 0' ;;
+      warned)  answer='cat; echo "warning: something" >&2; exit 0' ;;
+    esac
+    printf '#!/bin/sh\nfor a in "$@"; do\n  [ "$a" != diff-tree ] || { : >"%s"; %s; }\ndone\nexec "%s" "$@"\n' \
+      "$PARENT/asked" "$answer" "$real" >"$PARENT/oddgit/git"
+    chmod +x "$PARENT/oddgit/git"
+    rm -f "$PARENT/asked"
+    integrate "$H" "$PARENT/gate-with"
+    [ -e "$PARENT/asked" ] || { echo "$how: diff-tree was not asked"; return 1; }
+    if [ "$how" = pairs ]; then
+      assert_proceeds || { echo "$how"; return 1; }
+      ! grep -qF 'release in effect' <<<"$GATE_OUT" || { echo "$how"; show_gate; return 1; }
+    else
+      assert_refused || { echo "$how"; return 1; }
+      grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
+    fi
+  done
+}
+
+# --- the review round's cases (AB#1160) ---------------------------------------
+
+# The gate on repository $2 under /bin/bash (3.2 on macOS; a newer one on Linux,
+# where the two runs are of one version) and under the bash on PATH, with the
+# directory $3, when given, ahead of its PATH. For a runtime that differs,
+# "judged" is the refusal and "confirmed" is a question with no release named.
+verdict_under_both() {  # verdict_under_both judged|confirmed <repo> [dir]
+  local b
+  while IFS= read -r b; do
+    printf '#!/bin/sh\nPATH="%s$PATH" exec "%s" "%s"\n' "${3:+$3:}" "$b" "$HOME/.claude/hooks/gate-runtime-currency.sh" \
+      >"$PARENT/gate-both"
+    chmod +x "$PARENT/gate-both"
+    integrate "$2" "$PARENT/gate-both"
+    if [ "$1" = judged ]; then
+      assert_refused && grep -qF 'differs from its declared release' <<<"$GATE_ERR" \
+        || { echo "$b: not judged"; show_gate; return 1; }
+    else
+      assert_proceeds && [ "$(decision)" = ask ] && ! grep -qF 'release in effect' <<<"$GATE_OUT" \
+        || { echo "$b: not merely confirmed"; show_gate; return 1; }
+    fi
+  done < <(both_bashes)
+}
+
+# A git in directory $1 that runs $2 (shell code, the real git's path in $real)
+# before the real git.
+git_shim() {
+  mkdir -p "$1"
+  printf '#!/bin/sh\nreal="%s"\n%s\nexec "$real" "$@"\n' "$(command -v git)" "$2" >"$1/git"
+  chmod +x "$1/git"
+}
+
+# git lists a ref whose commit is missing and exits 0; bash 3.2 and 5 once read
+# that list differently.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): an origin/main or a checked-out branch whose commit is missing is judged, under either bash" {
+  rolled_out_and_merging
+  runtime_differs
+  local how
+  for how in main checked-out; do
+    trunk_repo "missing-$how"
+    case "$how" in
+      main)
+        printf '%040d\n' 1 >"$H/.git/refs/remotes/origin/main" ;;
+      checked-out)
+        printf '%040d\n' 1 >"$H/.git/refs/heads/gone"
+        g -C "$H" symbolic-ref HEAD refs/heads/gone ;;
+    esac
+    verdict_under_both judged "$H" || { echo "$how"; return 1; }
+  done
+}
+
+# Many refs: each is read, and no time is asserted. What keeps the time linear is
+# the shape, a line printed for each ref and nothing appended to.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): of many refs of origin each is read, and the scan grows no variable for them" {
+  local fns
+  fns="$(bash -c '. "$1"; for f in $(compgen -A function); do
+      case "$f" in _hook_origin_*) declare -f "$f" ;; esac; done' _ "$REPO_ROOT/home/hooks/lib.sh")"
+  grep -qF 'diff-tree' <<<"$fns"
+  ! grep -F '+=' <<<"$fns" || return 1
+  # what the loop over the refs assigns: the ref's tree and the empty tree
+  fns="$(bash -c '. "$1"; declare -f _hook_origin_pairs' _ "$REPO_ROOT/home/hooks/lib.sh")"
+  run bash -c 'grep -oE "(^|[ ;])[A-Za-z_]+=" | tr -d " ;" | LC_ALL=C sort -u | tr "\n" " "' <<<"$fns"
+  [ "$output" = 'IFS= empty= tree= ' ] || { echo "assigns: $output"; return 1; }
+
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo many
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  local i
+  for ((i = 100; i < 400; i++)); do echo "create refs/remotes/origin/b$i $UNMARKED"; done \
+    | g -C "$H" update-ref --stdin
+  verdict_under_both confirmed "$H"
+  # the first and the last in git's order
+  for i in a zz; do
+    g -C "$H" update-ref "refs/remotes/origin/$i" "$MARKED"
+    verdict_under_both judged "$H" || { echo "$i"; return 1; }
+    g -C "$H" update-ref -d "refs/remotes/origin/$i"
+  done
+}
+
+# An origin/HEAD that holds a commit itself has no target with a line of its own.
+# An older git may warn about a symbolic one that dangles, which says nothing.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a plain origin/HEAD is read like any ref of origin, and only a symbolic one is skipped" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo plain-head
+  g -C "$H" symbolic-ref -d refs/remotes/origin/HEAD
+  g -C "$H" update-ref -d refs/remotes/origin/trunk
+  g -C "$H" update-ref --no-deref refs/remotes/origin/HEAD "$UNMARKED"
+  verdict_under_both confirmed "$H"
+  g -C "$H" update-ref --no-deref refs/remotes/origin/HEAD "$MARKED"
+  verdict_under_both judged "$H"
+  echo garbage >"$H/.git/refs/remotes/origin/HEAD"
+  verdict_under_both judged "$H"
+  # such a warning, for a symbolic origin/HEAD and for a plain one
+  git_shim "$PARENT/warns" 'case "$*" in
+    *for-each-ref*refs/remotes/origin) echo "warning: ignoring broken ref refs/remotes/origin/HEAD" >&2 ;;
+  esac'
+  rm "$H/.git/refs/remotes/origin/HEAD"
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  verdict_under_both confirmed "$H" "$PARENT/warns"
+  g -C "$H" symbolic-ref -d refs/remotes/origin/HEAD
+  g -C "$H" update-ref --no-deref refs/remotes/origin/HEAD "$UNMARKED"
+  verdict_under_both judged "$H" "$PARENT/warns"
+}
+
+# git prints a ref file's name in its warning as it is, newlines and all, so a name
+# can spell lines of its own: here the end of the list, and a warning about
+# origin/HEAD. With a marked trunk such a name must hide nothing; with an unmarked
+# one it is still a ref git warns about.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a ref file whose name holds newlines, or starts like origin/HEAD, hides no ref of origin, under either bash" {
+  rolled_out_and_merging
+  runtime_differs
+  local n=0 name tip
+  trunk_repo unnamed
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  verdict_under_both confirmed "$H"
+  for name in $'HEAD\n.\nx' $'HEAD\n.' $'HEAD\n' 'HEAD x'; do
+    n=$((n + 1))
+    for tip in marked unmarked; do
+      trunk_repo "named-$n-$tip"
+      g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+      [ "$tip" = unmarked ] || g -C "$H" update-ref refs/remotes/origin/trunk "$MARKED"
+      : >"$H/.git/refs/remotes/origin/$name"
+      verdict_under_both judged "$H" || { printf '%q over an %s trunk\n' "$name" "$tip"; return 1; }
+    done
+  done
+}
+
+# Shims stand in for what no git here says: an older one's warning about a
+# dangling origin/HEAD, translated unless git runs in the C locale, and text that
+# spells the end of a list where the listing of one name reads it.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): what git says of origin's refs is never read as their list, and only its warning about a dangling origin/HEAD is passed over" {
+  rolled_out_and_merging
+  runtime_differs
+  unset LC_ALL; export LANG=de_DE.UTF-8
+  local warning='warning: ignoring broken ref refs/remotes/origin/HEAD'
+  git_shim "$PARENT/older" 'case "$*" in
+    *for-each-ref*refs/remotes/origin)
+      if [ "${LC_ALL-}" = C ]; then echo "'"$warning"'" >&2
+      else echo "Warnung: fehlerhafte Referenz refs/remotes/origin/HEAD" >&2; fi ;;
+  esac'
+  trunk_repo older-git
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  verdict_under_both confirmed "$H" "$PARENT/older"
+  # the same warning with more behind it is not the one understood
+  git_shim "$PARENT/more" 'case "$*" in
+    *for-each-ref*refs/remotes/origin) printf "%s\n.\n" "'"$warning"'" >&2 ;;
+  esac'
+  g -C "$H" update-ref refs/remotes/origin/trunk "$MARKED"
+  verdict_under_both judged "$H" "$PARENT/more"
+  # origin/main is not there: what git says about it comes after such an end
+  git_shim "$PARENT/one-name" 'case "$*" in
+    *for-each-ref*refs/remotes/origin/main)
+      printf "warning: a\n.\nwarning: ignoring broken ref refs/remotes/origin/main\n" >&2 ;;
+  esac'
+  trunk_repo one-name
+  verdict_under_both confirmed "$H"
+  verdict_under_both judged "$H" "$PARENT/one-name"
+}
+
+# bash 5.2's read, in a UTF-8 locale, takes in the byte after half a character;
+# 3.2 and 5.3 do not. The verdict below does not show the fix, under 5.2 either: a
+# space follows the name in git's line. What shows it, under any bash, is the
+# locale git is started in.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): origin's refs are read in the C locale, whatever the caller's" {
+  local utf8
+  utf8="$(locale -a | grep -ixE '(en_US|C)\.utf-?8' | LC_ALL=C sort -r | head -n 1)" || true
+  [ -n "$utf8" ] || skip "no en_US or C locale in UTF-8 on this machine"
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo half-a-character
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  g -C "$H" update-ref refs/remotes/origin/trunk "$MARKED"
+  g -C "$H" pack-refs --all
+  # packed, since a disk may not take such a file name; sorted just before trunk
+  printf '%s refs/remotes/origin/trunj\303\n' "$UNMARKED" >>"$H/.git/packed-refs"
+  sed '1s/ sorted//' "$H/.git/packed-refs" >"$PARENT/packed" && cp "$PARENT/packed" "$H/.git/packed-refs"
+  [ "$(g -C "$H" for-each-ref --format=x refs/remotes/origin | wc -l | tr -d ' ')" -eq 2 ]
+  git_shim "$PARENT/locale" 'case "$*" in
+    *for-each-ref*refs/remotes/origin*) echo "${LC_ALL-unset}" >>"'"$PARENT/locales"'" ;;
+  esac'
+  export LC_ALL="$utf8"
+  verdict_under_both judged "$H" "$PARENT/locale"
+  [ "$(LC_ALL=C sort -u "$PARENT/locales")" = C ] || { cat "$PARENT/locales"; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a replace ref does not make a tree that holds the gate's file read as one that does not" {
+  rolled_out_and_merging
+  runtime_differs
+  local how tree
+  for how in main another-ref empty-tree checked-out; do
+    trunk_repo "replaced-$how"
+    case "$how" in
+      main)
+        g -C "$H" update-ref refs/remotes/origin/main "$MARKED" ;;
+      another-ref|empty-tree)
+        g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+        g -C "$H" update-ref refs/remotes/origin/renamed "$MARKED" ;;
+      checked-out)
+        g -C "$H" update-ref refs/heads/main "$MARKED" ;;
+    esac
+    if [ "$how" = empty-tree ]; then
+      tree="$(g -C "$H" mktree </dev/null)"
+      g -C "$H" replace "$tree" "$(g -C "$H" rev-parse "$MARKED^{tree}")"
+    else
+      g -C "$H" replace "$MARKED" "$UNMARKED"
+      ! g -C "$H" cat-file -e "$MARKED:home/hooks/gate-runtime-currency.sh" 2>/dev/null \
+        || { echo "$how: nothing is replaced"; return 1; }
+    fi
+    verdict_under_both judged "$H" || { echo "$how"; return 1; }
+  done
+}
+
+# git fetches what a refspec names under refs/remotes/origin, tags included.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a ref of origin that is a tag is read for the commit it leads to" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo tags
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  g -C "$H" tag -a -m t unmarked "$UNMARKED"
+  g -C "$H" tag -a -m t of-a-tree "$MARKED^{tree}"
+  g -C "$H" tag -a -m t marked "$MARKED"
+  g -C "$H" tag -a -m t of-marked refs/tags/marked 2>/dev/null
+  local t
+  for t in unmarked of-a-tree; do
+    g -C "$H" update-ref "refs/remotes/origin/$t" "$(g -C "$H" rev-parse "refs/tags/$t")"
+  done
+  verdict_under_both confirmed "$H"
+  for t in marked of-marked; do
+    g -C "$H" update-ref "refs/remotes/origin/$t" "$(g -C "$H" rev-parse "refs/tags/$t")"
+    verdict_under_both judged "$H" || { echo "$t"; return 1; }
+    g -C "$H" update-ref -d "refs/remotes/origin/$t"
+  done
+  # a git that does not follow a tag of a tag to its end says what it stopped at
+  git_shim "$PARENT/shallow-tags" 'case "$*" in
+    *for-each-ref*refs/remotes/origin) "$real" "$@"; echo " refs/remotes/origin/of-marked tag"; exit ;;
+  esac'
+  verdict_under_both judged "$H" "$PARENT/shallow-tags"
+}
+
+# Whatever a refspec fetched under origin counts: here the ref of a
+# pull request, in a clone with no branch under the first name.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): where the first name has no branch, a pull request's ref fetched under origin counts" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo pull-request
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  verdict_under_both confirmed "$H"
+  g -C "$H" update-ref refs/remotes/origin/pr/7 "$MARKED"
+  verdict_under_both judged "$H"
+}
+
 # @falsifies hook:gate-runtime-currency
 @test "hardening (supporting, proves no scenario): a link of the release whose target gained a trailing newline differs" {
   ln -s debugger.md "$WS/home/agents/alias.md"
@@ -1722,11 +2303,11 @@ drop_object() {  # drop_object <repo> <rev>
   rolled_out_and_merging
   local tool input; input="$(payload "$INTEGRATE")"
   for tool in sha256sum shasum; do hanging_tool "$PARENT/slow" "$tool"; done
-  gate_raw "$input" "$PARENT/slow:$PATH"
+  gate_raw "$input" "$PARENT/slow:$PATH" HOOK_DEADLINE_SECS=3
   assert_refused
   ! grep -qF 'has been consumed' <<<"$GATE_ERR" || { show_gate; return 1; }
   authorize 'merge before the deadline'
-  gate_raw "$input" "$PARENT/slow:$PATH"
+  gate_raw "$input" "$PARENT/slow:$PATH" HOOK_DEADLINE_SECS=6
   assert_refused
   [ ! -e "$HOME/.claude/gate-override.json" ] || { echo "the authorization is still there"; return 1; }
   grep -qF "An Operator's authorization was present and has been consumed." <<<"$GATE_ERR" || { show_gate; return 1; }
@@ -1743,21 +2324,21 @@ drop_object() {  # drop_object <repo> <rev>
   REAL_JQ="$(command -v jq)"
   local input tool bad="" file="$HOME/.claude/gate-override.json" log="$HOME/.claude/gate-log.jsonl"
   input="$(payload "$INTEGRATE")"
-  # says <case> <left|spent> <what the text has>
+  # says <case> <left|spent> <what the text has> [the other text that is true]
   says() {
     local is=spent
     [ ! -e "$file" ] || is=left
     [ "$is" = "$2" ] || { echo "$1: the authorization is $is"; return 1; }
-    grep -qF "$3" <<<"$GATE_ERR" || bad+="$1; "
+    grep -qF -e "$3" ${4:+-e "$4"} <<<"$GATE_ERR" || bad+="$1; "
     if [ "$2" = left ] && grep -qF 'has been consumed' <<<"$GATE_ERR"; then bad+="$1 calls it consumed; "; fi
   }
   # cut off by the deadline after a rename that failed
   for tool in sha256sum shasum; do hanging_tool "$PARENT/slow" "$tool"; done
   printf '#!/bin/sh\nexit 1\n' >"$PARENT/slow/mv"; chmod +x "$PARENT/slow/mv"
   authorize 'cannot be taken'
-  gate_raw "$input" "$PARENT/slow:$PATH"
+  gate_raw "$input" "$PARENT/slow:$PATH" HOOK_DEADLINE_SECS=6
   assert_refused
-  grep -qF 'could not be judged within 3s; refused' <<<"$GATE_ERR" || { show_gate; return 1; }
+  grep -qF 'could not be judged within 6s; refused' <<<"$GATE_ERR" || { show_gate; return 1; }
   says 'the deadline, not taken' left 'was present and could not be consumed'
   tail -n 1 "$log" | jq -e '.event == "deny" and (.reason | test("has been consumed") | not)' >/dev/null \
     || bad+='the record of that; '
@@ -1774,7 +2355,9 @@ drop_object() {  # drop_object <repo> <rev>
   printf '#!/bin/sh\nexit 1\n' >"$PARENT/notr/tr"
   chmod +x "$PARENT/hunggit/git" "$PARENT/notr/tr"
   for tool in hunggit notr; do
-    gate_raw "$input" "$PARENT/$tool:$PATH"
+    # the hang is cut off, in git; the failing tr refuses by itself
+    local limit=6; [ "$tool" = hunggit ] || limit=30
+    gate_raw "$input" "$PARENT/$tool:$PATH" HOOK_DEADLINE_SECS="$limit"
     assert_refused
     says "$tool" left 'is present and was not consumed'
   done
@@ -1786,9 +2369,12 @@ drop_object() {  # drop_object <repo> <rev>
   authorize 'spent, then a hang'
   # four calls more read it, and all of them come before the last of the others
   jq_until "$((tool + 4))" 'exec sleep 14'
-  gate_raw "$input" "$PARENT/later:$PATH"
+  gate_raw "$input" "$PARENT/later:$PATH" HOOK_DEADLINE_SECS=6
   assert_refused
-  says 'a hang after it' spent 'one that was present has been consumed'
+  # Held up in the hang, the judging child is ended and its supervisor speaks;
+  # past its own deadline before that call, the child does. Each is true.
+  says 'a hang after it' spent "No Operator's authorization is left: one that was present has been consumed." \
+    "An Operator's authorization was present and has been consumed."
   [ -z "$bad" ] || { echo "not so: $bad"; return 1; }
 }
 
