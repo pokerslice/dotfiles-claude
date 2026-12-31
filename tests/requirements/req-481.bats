@@ -181,6 +181,24 @@ setup_v2_fixture() {
   grep -qF "home/hooks/guard-default-branch.sh is not executable" <<<"$output"
 }
 
+@test "REQ-481: validate-config.sh fails on any git hook that is not executable, and on a missing one of the three" {
+  setup_v2_fixture
+  local dir="$V2_REPO/scripts/git-hooks" section="git pre-commit hook is executable"
+  run vc_section "$V2_REPO" "$section"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+
+  printf '#!/bin/sh\n' >"$dir/commit-msg"
+  chmod -x "$dir/commit-msg"
+  run vc_section "$V2_REPO" "$section"
+  [ "$status" -ne 0 ]
+  grep -qF "FAIL: scripts/git-hooks/commit-msg is missing or not executable" <<<"$output"
+
+  rm "$dir/commit-msg" "$dir/pre-push"
+  run vc_section "$V2_REPO" "$section"
+  [ "$status" -ne 0 ]
+  grep -qF "FAIL: scripts/git-hooks/pre-push is missing or not executable" <<<"$output"
+}
+
 # @falsifies section:Skill frontmatter
 @test "REQ-481: validate-config.sh fails when a skill's SKILL.md is missing its frontmatter" {
   setup_v2_fixture

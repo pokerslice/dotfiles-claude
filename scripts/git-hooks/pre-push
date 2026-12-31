@@ -14,7 +14,12 @@ while IFS= read -r line; do
   # "<source> <sha> <remote ref> <remote sha>", read from the END: the source is
   # the text as typed and may hold spaces (HEAD^{/some words}:main).
   line="${line% *}"
-  [ "${line##* }" = refs/heads/main ] || continue
+  # Any ASCII letter case: a case-insensitive filesystem keeps origin/Main in the
+  # file of origin/main, which reference-transaction believes.
+  case "${line##* }" in
+    [Rr][Ee][Ff][Ss]/[Hh][Ee][Aa][Dd][Ss]/[Mm][Aa][Ii][Nn]) ;;
+    *) continue ;;
+  esac
   echo "BLOCKED: main takes changes through a pull request, not a push. Push your branch and open one." >&2
   exit 1
 done

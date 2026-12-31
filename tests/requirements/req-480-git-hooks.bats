@@ -58,6 +58,7 @@ setup() {
   export FEATURE
   git switch -q main
   SEED="$(git rev-parse main)"
+  ZERO=0000000000000000000000000000000000000000
   git config core.hooksPath scripts/git-hooks
 }
 
@@ -123,6 +124,8 @@ MOVES=(
     'B=main; git push -q origin feature:$B' \
     'sh -c "git push -q origin feature:refs/heads/main"' \
     'git push -q "$(git remote get-url origin)" feature:main' \
+    'git push -q origin feature:Main' \
+    'git push -q origin feature:refs/Heads/MAIN' \
     'git push -q origin "$FEATURE^{/a feature}:main"' \
     'git push -q origin "$FEATURE~1:refs/heads/aaa"; git push -q origin feature:aaa feature:main' \
     'git push -q --delete origin main'; do
@@ -187,6 +190,14 @@ MOVES=(
   git reset -q --hard "$SEED"
   bash -c "$step"
   [ "$(local_main)" = "$FEATURE" ]
+  # And with main checked out in another worktree, where git refuses the fetch.
+  [[ "$output" == *"main checked out in another worktree: run that merge there"* ]] || return 1
+  git reset -q --hard "$SEED"
+  git worktree add -q "$TMP/wt" work
+  run git -C "$TMP/wt" fetch . origin/main:main
+  [ "$status" -ne 0 ]
+  bash -c "$step"
+  [ "$(local_main)" = "$FEATURE" ]
 }
 
 @test "REQ-480: a main that was ahead already can be packed, reset in place and wound back, not extended" {
@@ -226,7 +237,7 @@ MOVES=(
   git add s.txt
   run git rebase --continue
   [ "$status" -ne 0 ]
-  [[ "$output" == *"A rebase, am or cherry-pick that is still running: run it again with --abort."* ]]
+  [[ "$output" == *"A rebase, am, cherry-pick or revert that is still running: run it again with --abort."* ]] || return 1
   [[ "$output" == *"This drops conflicts you resolved; to keep them, git checkout -b and git commit first."* ]] || return 1
   git checkout -q -b fix/keep-resolved
   run git commit -m kept # the rebase has committed it already
@@ -285,7 +296,8 @@ MOVES=(
   echo more >>new.txt
   run git merge -q --ff-only feature
   [ "$status" -ne 0 ]
-  [[ "$output" == *"from a refused merge, pull or cherry-pick: git stash"* ]]
+  [[ "$output" == *"from a refused merge, pull, cherry-pick, revert, reset,
+                  switch -C or checkout -B: git stash"* ]] || return 1
   git stash -q
   [ -z "$(git status --porcelain)" ]
   # Nothing is lost: the staged file, the edit on top of it and the unstaged edit.
@@ -293,16 +305,26 @@ MOVES=(
   [ "$(cat new.txt)" = "$(printf 'only copy\nmore')" ]
   [ "$(cat s.txt)" = "$(printf 's\nmine')" ]
   git reset -q --hard
-  # The same way out of a real merge and a cherry-pick; neither is left running.
+  # The same way out of the others it names; none is left running.
   local c
-  for c in 'merge -q --no-ff' cherry-pick; do
-    run git $c feature
+  for c in 'merge -q --no-ff feature' 'cherry-pick feature' 'revert --no-edit HEAD' \
+    'reset -q --hard feature' 'switch -q -C main feature' 'checkout -q -B main feature'; do
+    run git $c
     [ "$status" -ne 0 ]
+    [ -n "$(git status --porcelain)" ] || { echo "leaves nothing: $c"; false; }
     git stash -q
     [ -z "$(git status --porcelain)" ]
     [ ! -e .git/MERGE_HEAD ]
     [ ! -e .git/CHERRY_PICK_HEAD ]
+    [ ! -e .git/REVERT_HEAD ]
   done
+  # A revert of several commits is left running.
+  run git revert --no-edit HEAD~1..HEAD HEAD~1
+  [ "$status" -ne 0 ]
+  [ -e .git/sequencer ]
+  git revert --abort
+  [ ! -e .git/sequencer ]
+  [ -z "$(git status --porcelain)" ]
   # A merge with a conflict resolved by hand: its files go to a branch.
   git switch -q -c other
   echo other >s.txt
@@ -321,7 +343,7 @@ MOVES=(
   git add s.txt
   run git commit -q -m merged
   [ "$status" -ne 0 ]
-  [[ "$output" == *"git checkout -b type/short-description"* ]]
+  [[ "$output" == *"git checkout -b type/short-description"* ]] || return 1
   git checkout -q -b fix/keep-merge
   git commit -q -m merged
   [ "$(git show HEAD:s.txt)" = resolved ]
@@ -380,6 +402,23 @@ update refs/heads/main $FEATURE"
   [ "$(local_main)" = "$SEED" ]
 }
 
+@test "REQ-480: a forged commit-graph does not make new work look like the server's" {
+  # Two root commits, as the forger needs; the graph says work is server's parent.
+  # The server's main is one further: git reads the tip itself from its object.
+  local work server
+  work="$(git commit-tree -m work "HEAD^{tree}")"
+  server="$(git commit-tree -m server "HEAD^{tree}")"
+  git update-ref refs/remotes/origin/main "$(git commit-tree -p "$server" -m tip "HEAD^{tree}")"
+  # forge_commit_graph CHILD PARENT, in $TARGET
+  eval "$(sed -n '/^forge_commit_graph() {/,/^}/p' "$REPO_ROOT/tests/requirements/req-1034-floor-reflog.bats")"
+  declare -F forge_commit_graph
+  TARGET="$R" forge_commit_graph "$server" "$work" || skip "could not forge a commit-graph with this git"
+  git merge-base --is-ancestor "$work" origin/main || skip "this git does not trust the forged commit-graph"
+  run git update-ref refs/heads/main "$work"
+  [ "$status" -ne 0 ]
+  [ "$(local_main)" = "$SEED" ]
+}
+
 @test "REQ-480: with nothing fetched for main there is nothing to compare with, so the hook allows" {
   git update-ref -d refs/remotes/origin/main
   echo x >x
@@ -408,14 +447,69 @@ update refs/heads/main $FEATURE"
     [[ "$output" == *"BLOCKED: local 'main'"* ]] || { echo "$ref: $output"; false; }
     [ "$(local_main)" = "$SEED" ]
   done
-  # Every one in a transaction is judged, not only the first.
-  run git update-ref --stdin <<<"update refs/heads/Main $SEED
-update refs/heads/main $FEATURE"
-  [ "$status" -ne 0 ]
-  [ "$(local_main)" = "$SEED" ]
+  # Every one in a transaction is judged, not only the first. By hand: where the
+  # two are one file, git's own lock refuses the pair before it asks the hook.
+  run scripts/git-hooks/reference-transaction prepared <<<"$ZERO $SEED refs/heads/Main
+$ZERO $FEATURE refs/heads/main"
+  [ "$status" -eq 1 ]
   # a name that only contains it is another branch
   git update-ref refs/heads/main2 "$FEATURE"
   git update-ref refs/heads/domain "$FEATURE"
+}
+
+# A server can have a branch Main beside main. On a case-insensitive filesystem
+# the clone keeps both in the file of origin/main, and the last one written wins.
+@test "REQ-480: a branch Main on the server does not stand in for the server's main" {
+  local i
+  # Packed, so that the server holds both names on such a filesystem too.
+  git --git-dir="$SERVER" pack-refs --all
+  git push -q --no-verify origin feature:Main # its tracking update writes origin/Main
+  run git update-ref refs/heads/main "$FEATURE"
+  [ "$status" -ne 0 ]
+  git --git-dir="$SERVER" pack-refs --all
+  git --git-dir="$SERVER" update-ref refs/heads/main "$SEED"
+  git --git-dir="$SERVER" pack-refs --all
+  for i in 1 2; do
+    git fetch -q origin # and it does not fail
+    run git update-ref refs/heads/main "$FEATURE"
+    [ "$status" -ne 0 ]
+    [ "$(local_main)" = "$SEED" ]
+  done
+  # main can still follow the server, with the steps the message prints.
+  [[ "$output" == *"git fetch origin main, then"* ]] || return 1
+  git switch -q -c theirs
+  git commit -q --allow-empty -m theirs
+  git push -q origin theirs
+  git --git-dir="$SERVER" update-ref refs/heads/main "$(git rev-parse theirs)"
+  git --git-dir="$SERVER" pack-refs --all
+  git switch -q main
+  git fetch -q origin
+  git fetch -q origin main
+  git merge -q --ff-only origin/main
+  [ "$(local_main)" = "$(git rev-parse theirs)" ]
+}
+
+# The same with the shared file written by hand, so that it binds on a
+# case-sensitive filesystem too.
+@test "REQ-480: origin/main is not believed while it holds what was written to origin/Main" {
+  local told="scripts/git-hooks/reference-transaction prepared"
+  $told <<<"$ZERO $FEATURE refs/remotes/origin/Main"
+  echo "$FEATURE" >.git/refs/remotes/origin/main
+  run git update-ref refs/heads/main "$FEATURE"
+  [ "$status" -ne 0 ]
+  git pack-refs --all # packing it is not writing it
+  run git update-ref refs/heads/main "$FEATURE"
+  [ "$status" -ne 0 ]
+  [ "$(local_main)" = "$SEED" ]
+  # Changed under its own name it counts again.
+  git update-ref refs/remotes/origin/main "$SEED"
+  git update-ref refs/remotes/origin/main "$FEATURE"
+  git update-ref refs/heads/main "$FEATURE"
+  # A Main that is level with origin/main casts no doubt on it.
+  git update-ref refs/heads/main "$SEED"
+  $told <<<"$ZERO $FEATURE refs/remotes/origin/Main"
+  git update-ref refs/heads/main "$FEATURE"
+  [ "$(local_main)" = "$FEATURE" ]
 }
 
 @test "REQ-480: a linked worktree is guarded too" {

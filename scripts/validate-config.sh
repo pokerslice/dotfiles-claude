@@ -1220,7 +1220,8 @@ echo "== git pre-commit hook is executable =="
 # '[ -x ... ]' can stay green after this one regresses).
 is_executable_file() { [ -x "$1" ]; }
 
-for _git_hook in pre-commit pre-push reference-transaction; do
+# The three names must exist; every other file there must be executable too.
+for _git_hook in $(printf '%s\n' pre-commit pre-push reference-transaction scripts/git-hooks/* | sed 's|.*/||' | sort -u); do
   if is_executable_file "scripts/git-hooks/$_git_hook"; then
     echo "ok:   scripts/git-hooks/$_git_hook is executable"
   else
