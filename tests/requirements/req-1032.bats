@@ -1102,12 +1102,18 @@ assert_bypassed_once() {  # assert_bypassed_once <the Operator's reason>
 # --- hardening: a jq that does not run, a file that does not parse, a listing
 # that is not whole (AB#1041) ---------------------------------------------------
 
-# The installed gate on the raw input $1, with the PATH $2 (default: this one),
-# under a deadline of 3 s. Sets what integrate sets. fd 3 is bats' own: a hung
-# tool must not hold it.
-gate_raw() {
+# The installed gate on the raw input $1, with the PATH $2 (default: this one).
+# Sets what integrate sets. fd 3 is bats' own: a hung tool must not hold it.
+# It runs under the gate's own full limit, 30 s: a verdict that does not come
+# from the deadline is not to be cut off by a short one. A test of a hang or a
+# cut-off asks for less:
+# HOOK_DEADLINE_SECS=3, or 6 where what it asserts needs the gate to get past
+# its first steps (to the authorization, git or the hash tool) before the cut.
+gate_raw() {  # gate_raw <raw input> [PATH] [NAME=VALUE...]
+  local input="$1" path="${2:-$PATH}"
+  shift; [ "$#" -eq 0 ] || shift
   GATE_STATUS=0
-  ( cd "$WS" && printf '%s' "$1" | env -u CLAUDE_HARNESS_STORE HOOK_DEADLINE_SECS=3 PATH="${2:-$PATH}" \
+  ( cd "$WS" && printf '%s' "$input" | env -u CLAUDE_HARNESS_STORE HOOK_DEADLINE_SECS=30 "$@" PATH="$path" \
       "$HOME/.claude/hooks/gate-runtime-currency.sh" 3>&- ) \
     >"$PARENT/gate.out" 2>"$PARENT/gate.err" 3>&- || GATE_STATUS=$?
   GATE_OUT="$(cat "$PARENT/gate.out")"
@@ -1144,7 +1150,7 @@ jq_until() {
   nojq_path
   authorize 'merge without jq'
   cp "$HOME/.claude/gate-override.json" "$PARENT/authorization"
-  local input how path want log="$HOME/.claude/gate-log.jsonl"
+  local input how path want limit log="$HOME/.claude/gate-log.jsonl"
   input="$(payload "$INTEGRATE")"
   mkdir -p "$PARENT/fails" "$PARENT/hangs" "$PARENT/mute"
   printf '#!/bin/sh\nexit 127\n' >"$PARENT/fails/jq"
@@ -1152,15 +1158,15 @@ jq_until() {
   printf '#!/bin/sh\nexit 0\n' >"$PARENT/mute/jq"
   chmod +x "$PARENT"/fails/jq "$PARENT"/hangs/jq "$PARENT"/mute/jq
   for how in missing fails hangs mute; do
-    path="$PARENT/$how:$PATH"
+    path="$PARENT/$how:$PATH" limit=30
     case "$how" in
       missing) path="$NOJQ" want='jq is not on PATH' ;;
       fails) want="the jq at $PARENT/fails/jq does not run" ;;
-      hangs) want="the jq at $PARENT/hangs/jq did not answer within 3s" ;;
+      hangs) want="the jq at $PARENT/hangs/jq did not answer within 3s" limit=3 ;;
       mute) want='jq read no command from the tool call' ;;
     esac
     rm -f "$log"
-    gate_raw "$input" "$path"
+    gate_raw "$input" "$path" HOOK_DEADLINE_SECS="$limit"
     assert_refused || { echo "$how"; return 1; }
     [ -z "$GATE_OUT" ]
     grep -qF "$want" <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
@@ -1267,7 +1273,7 @@ ROWS
     for k in 2 "$total"; do
       jq_until "$k" 'exec sleep 40'
       began=$SECONDS
-      gate_raw "$input" "$PARENT/with:$later"
+      gate_raw "$input" "$PARENT/with:$later" HOOK_DEADLINE_SECS=3
       assert_refused || { echo "$b: jq hangs at call $k of $total"; return 1; }
       [ $((SECONDS - began)) -lt 20 ] || { echo "took $((SECONDS - began)) s"; return 1; }
       grep -qF 'could not be judged within 3s' <<<"$GATE_ERR" || { show_gate; return 1; }
@@ -1279,14 +1285,14 @@ ROWS
   gate_raw "$input" "$later"
   assert_refused
   jq_until "$(cat "$PARENT/calls")" 'exec sleep 40'
-  gate_raw "$input" "$later"
+  gate_raw "$input" "$later" HOOK_DEADLINE_SECS=3
   assert_refused
   chmod 555 "$REL_DIR/home/hooks/gate-forge-landing.sh"
   # and what hung does not go on once it is refused: the authorization the
   # Operator gives next is not spent when the tool returns
   mkdir -p "$PARENT/slow"
   printf '#!/bin/sh\nexec sleep 14\n' >"$PARENT/slow/git"; chmod +x "$PARENT/slow/git"
-  gate_raw "$input" "$PARENT/slow:$PATH"
+  gate_raw "$input" "$PARENT/slow:$PATH" HOOK_DEADLINE_SECS=3
   assert_refused
   authorize 'after the hang'
   cp "$HOME/.claude/gate-log.jsonl" "$PARENT/log"
@@ -1401,10 +1407,10 @@ runtime_restored() { chmod 555 "$REL_DIR/home/hooks/gate-forge-landing.sh"; }
     all_ended || { echo "$b jq"; return 1; }
     # in the comparison: the child's own deadline speaks, not the hook that waits
     : >"$PARENT/pids"
-    gate_piped "$input" "$PARENT/with:$PARENT/slow:$PATH"
+    gate_piped "$input" "$PARENT/with:$PARENT/slow:$PATH" HOOK_DEADLINE_SECS=6
     assert_refused || { echo "$b hash"; return 1; }
     [ "$GATE_SECS" -lt 15 ] || { echo "$b: the hash tool held an output open for $GATE_SECS s"; return 1; }
-    grep -qF 'the integrate could not be judged within 3s; refused' <<<"$GATE_ERR" || { show_gate; return 1; }
+    grep -qF 'the integrate could not be judged within 6s; refused' <<<"$GATE_ERR" || { show_gate; return 1; }
     all_ended || { echo "$b hash"; return 1; }
   done < <(both_bashes)
 }
@@ -1423,7 +1429,8 @@ runtime_restored() { chmod 555 "$REL_DIR/home/hooks/gate-forge-landing.sh"; }
     ln -sf "$b" "$PARENT/with/bash"
     for how in nolog nopgrep; do
       : >"$PARENT/pids"
-      gate_piped "$input" "$PARENT/with:$PARENT/$how:$PARENT/nojq:$PATH"
+      # the full limit: the jq probe is to fail, not to run out of time
+      gate_piped "$input" "$PARENT/with:$PARENT/$how:$PARENT/nojq:$PATH" HOOK_DEADLINE_SECS=30
       assert_refused || { echo "$b $how"; return 1; }
       [ "$GATE_SECS" -lt 15 ] || { echo "$b $how: took $GATE_SECS s"; return 1; }
       grep -qF "the jq at $PARENT/nojq/jq does not run" <<<"$GATE_ERR" || { show_gate; return 1; }
@@ -2296,11 +2303,11 @@ git_shim() {
   rolled_out_and_merging
   local tool input; input="$(payload "$INTEGRATE")"
   for tool in sha256sum shasum; do hanging_tool "$PARENT/slow" "$tool"; done
-  gate_raw "$input" "$PARENT/slow:$PATH"
+  gate_raw "$input" "$PARENT/slow:$PATH" HOOK_DEADLINE_SECS=3
   assert_refused
   ! grep -qF 'has been consumed' <<<"$GATE_ERR" || { show_gate; return 1; }
   authorize 'merge before the deadline'
-  gate_raw "$input" "$PARENT/slow:$PATH"
+  gate_raw "$input" "$PARENT/slow:$PATH" HOOK_DEADLINE_SECS=6
   assert_refused
   [ ! -e "$HOME/.claude/gate-override.json" ] || { echo "the authorization is still there"; return 1; }
   grep -qF "An Operator's authorization was present and has been consumed." <<<"$GATE_ERR" || { show_gate; return 1; }
@@ -2317,21 +2324,21 @@ git_shim() {
   REAL_JQ="$(command -v jq)"
   local input tool bad="" file="$HOME/.claude/gate-override.json" log="$HOME/.claude/gate-log.jsonl"
   input="$(payload "$INTEGRATE")"
-  # says <case> <left|spent> <what the text has>
+  # says <case> <left|spent> <what the text has> [the other text that is true]
   says() {
     local is=spent
     [ ! -e "$file" ] || is=left
     [ "$is" = "$2" ] || { echo "$1: the authorization is $is"; return 1; }
-    grep -qF "$3" <<<"$GATE_ERR" || bad+="$1; "
+    grep -qF -e "$3" ${4:+-e "$4"} <<<"$GATE_ERR" || bad+="$1; "
     if [ "$2" = left ] && grep -qF 'has been consumed' <<<"$GATE_ERR"; then bad+="$1 calls it consumed; "; fi
   }
   # cut off by the deadline after a rename that failed
   for tool in sha256sum shasum; do hanging_tool "$PARENT/slow" "$tool"; done
   printf '#!/bin/sh\nexit 1\n' >"$PARENT/slow/mv"; chmod +x "$PARENT/slow/mv"
   authorize 'cannot be taken'
-  gate_raw "$input" "$PARENT/slow:$PATH"
+  gate_raw "$input" "$PARENT/slow:$PATH" HOOK_DEADLINE_SECS=6
   assert_refused
-  grep -qF 'could not be judged within 3s; refused' <<<"$GATE_ERR" || { show_gate; return 1; }
+  grep -qF 'could not be judged within 6s; refused' <<<"$GATE_ERR" || { show_gate; return 1; }
   says 'the deadline, not taken' left 'was present and could not be consumed'
   tail -n 1 "$log" | jq -e '.event == "deny" and (.reason | test("has been consumed") | not)' >/dev/null \
     || bad+='the record of that; '
@@ -2348,7 +2355,9 @@ git_shim() {
   printf '#!/bin/sh\nexit 1\n' >"$PARENT/notr/tr"
   chmod +x "$PARENT/hunggit/git" "$PARENT/notr/tr"
   for tool in hunggit notr; do
-    gate_raw "$input" "$PARENT/$tool:$PATH"
+    # the hang is cut off, in git; the failing tr refuses by itself
+    local limit=6; [ "$tool" = hunggit ] || limit=30
+    gate_raw "$input" "$PARENT/$tool:$PATH" HOOK_DEADLINE_SECS="$limit"
     assert_refused
     says "$tool" left 'is present and was not consumed'
   done
@@ -2360,9 +2369,12 @@ git_shim() {
   authorize 'spent, then a hang'
   # four calls more read it, and all of them come before the last of the others
   jq_until "$((tool + 4))" 'exec sleep 14'
-  gate_raw "$input" "$PARENT/later:$PATH"
+  gate_raw "$input" "$PARENT/later:$PATH" HOOK_DEADLINE_SECS=6
   assert_refused
-  says 'a hang after it' spent 'one that was present has been consumed'
+  # Held up in the hang, the judging child is ended and its supervisor speaks;
+  # past its own deadline before that call, the child does. Each is true.
+  says 'a hang after it' spent "No Operator's authorization is left: one that was present has been consumed." \
+    "An Operator's authorization was present and has been consumed."
   [ -z "$bad" ] || { echo "not so: $bad"; return 1; }
 }
 
