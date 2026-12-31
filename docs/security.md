@@ -423,17 +423,20 @@ repository** and of one of which git reports that it cannot tell (`hook_is_harne
 A harness repository holds the gate's own file on origin's branch under one of two
 names, the one `origin/HEAD` names (`init.defaultBranch`, else `main`, where it names
 none) and `main`, or in the commit checked out. Where the first of the two has no
-branch, as after a rename of origin's default branch and a pruning fetch, every ref
-under `refs/remotes/origin` that names a commit, itself or through tags, is read too,
-and a plain (not symbolic) `origin/HEAD` is read only then. Those are the refs as the
-clone last fetched them, and whatever a refspec fetched there counts, whoever wrote
+branch, as after a rename of origin's default branch and a pruning fetch, the refs git
+lists under `refs/remotes/origin` that name a commit, itself or through tags, are read
+too, and a plain (not symbolic) `origin/HEAD` is read only then. Those are the refs as
+the clone last fetched them, and whatever a refspec fetched there counts, whoever wrote
 it: the refs of pull requests as well, those from people who cannot push to origin
 included. Replace refs are ignored. Unenforced, so a harness repository can be taken
-for none: while the first of the two names has a branch, a default branch under neither
-is not looked at; in a directory below `refs/remotes/origin` that cannot be read git
-lists no ref and reports nothing, so the reading of every ref misses those in it; and a
-remote not called `origin` is not looked at. In those cases only what else is read
-decides, and where none of it holds the file the merge is not judged. An object a
+for none: the refs are the clone's own, so whatever can write in its `.git` can change
+or hide them, and git may list fewer than there are and report nothing, as it does for
+those in a directory below `refs/remotes/origin` that cannot be read; while the first
+of the two names has a branch, a default branch under neither is not looked at, and a
+push alone can bring that back (once a branch without the file is pushed under the
+stale name and fetched, the refs under neither name are no longer read); and a remote
+not called `origin` is not looked at. In those cases only what else is read decides, and
+where none of it holds the file the merge is not judged. An object a
 partial clone lacks is not fetched, so a tree it lacks, as in a treeless clone of an
 ordinary repository, is one git cannot tell about. Nothing is fetched since the
 repository's configuration names the

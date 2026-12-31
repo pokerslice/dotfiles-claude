@@ -2073,9 +2073,67 @@ git_shim() {
   verdict_under_both judged "$H" "$PARENT/warns"
 }
 
-# bash 5.2 in a UTF-8 locale reads a ref name that ends in half a character
-# together with the line after it; 3.2 and 5.3 do not. The verdict below shows it
-# under 5.2 only; what shows it under any bash is the locale git is started in.
+# git prints a ref file's name in its warning as it is, newlines and all, so a name
+# can spell lines of its own: here the end of the list, and a warning about
+# origin/HEAD. With a marked trunk such a name must hide nothing; with an unmarked
+# one it is still a ref git warns about.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a ref file whose name holds newlines, or starts like origin/HEAD, hides no ref of origin, under either bash" {
+  rolled_out_and_merging
+  runtime_differs
+  local n=0 name tip
+  trunk_repo unnamed
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  verdict_under_both confirmed "$H"
+  for name in $'HEAD\n.\nx' $'HEAD\n.' $'HEAD\n' 'HEAD x'; do
+    n=$((n + 1))
+    for tip in marked unmarked; do
+      trunk_repo "named-$n-$tip"
+      g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+      [ "$tip" = unmarked ] || g -C "$H" update-ref refs/remotes/origin/trunk "$MARKED"
+      : >"$H/.git/refs/remotes/origin/$name"
+      verdict_under_both judged "$H" || { printf '%q over an %s trunk\n' "$name" "$tip"; return 1; }
+    done
+  done
+}
+
+# Shims stand in for what no git here says: an older one's warning about a
+# dangling origin/HEAD, translated unless git runs in the C locale, and text that
+# spells the end of a list where the listing of one name reads it.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): what git says of origin's refs is never read as their list, and only its warning about a dangling origin/HEAD is passed over" {
+  rolled_out_and_merging
+  runtime_differs
+  unset LC_ALL; export LANG=de_DE.UTF-8
+  local warning='warning: ignoring broken ref refs/remotes/origin/HEAD'
+  git_shim "$PARENT/older" 'case "$*" in
+    *for-each-ref*refs/remotes/origin)
+      if [ "${LC_ALL-}" = C ]; then echo "'"$warning"'" >&2
+      else echo "Warnung: fehlerhafte Referenz refs/remotes/origin/HEAD" >&2; fi ;;
+  esac'
+  trunk_repo older-git
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  verdict_under_both confirmed "$H" "$PARENT/older"
+  # the same warning with more behind it is not the one understood
+  git_shim "$PARENT/more" 'case "$*" in
+    *for-each-ref*refs/remotes/origin) printf "%s\n.\n" "'"$warning"'" >&2 ;;
+  esac'
+  g -C "$H" update-ref refs/remotes/origin/trunk "$MARKED"
+  verdict_under_both judged "$H" "$PARENT/more"
+  # origin/main is not there: what git says about it comes after such an end
+  git_shim "$PARENT/one-name" 'case "$*" in
+    *for-each-ref*refs/remotes/origin/main)
+      printf "warning: a\n.\nwarning: ignoring broken ref refs/remotes/origin/main\n" >&2 ;;
+  esac'
+  trunk_repo one-name
+  verdict_under_both confirmed "$H"
+  verdict_under_both judged "$H" "$PARENT/one-name"
+}
+
+# bash 5.2's read, in a UTF-8 locale, takes in the byte after half a character;
+# 3.2 and 5.3 do not. The verdict below does not show the fix, under 5.2 either: a
+# space follows the name in git's line. What shows it, under any bash, is the
+# locale git is started in.
 # @falsifies hook:gate-runtime-currency
 @test "hardening (supporting, proves no scenario): origin's refs are read in the C locale, whatever the caller's" {
   local utf8

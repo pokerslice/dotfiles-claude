@@ -2332,6 +2332,8 @@ store_lock() {
     fi
   fi
   aside="$STORE/.lock.stale.$$"
+  # DEFERRED: AB#1172 — a moved lock put back with mv can land inside the next
+  # run's lock.
   if ! mv "$lock" "$aside" 2>/dev/null \
      || [ "$(head -n 1 "$aside/pid" 2>/dev/null)" != "$pid" ]; then
     [ ! -d "$aside" ] || mv "$aside" "$lock" 2>/dev/null || true
