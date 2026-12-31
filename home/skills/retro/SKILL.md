@@ -10,7 +10,8 @@ description: >
   retired retrospective + qa-critique agents. Use at end-of-drain, or after any
   change that shipped OUTSIDE the drain loop (an inline fix, a hand-authored PR, a
   hotfix). Trigger phrases: "run the retro", "close the batch", "what could we do
-  better?", "analyze the drain". Opens ONE consolidated proposal; never self-applies.
+  better?", "analyze the drain". Opens ONE consolidated proposal and posts one cost
+  comment on each worked item; never self-applies.
 ---
 
 # retro — a finding may not be remembered harder
@@ -27,7 +28,8 @@ Invoked as the **final step of `/drain`** over the just-closed batch (SKILL.md
 § 4), and standalone after any change that shipped outside the drain loop — that
 class skips the dispatch loop, so it also skips the retro unless run explicitly.
 This is a leaf process: it reads evidence and opens **one** consolidated proposal;
-it dispatches nothing and self-applies nothing.
+it dispatches nothing and self-applies nothing. Its one write to the board is a cost
+comment on each item the batch worked (§ 1 Cost), also when it opens no proposal.
 
 **Distinct from capturing a per-project learning** (the `/capture-learning`
 skill): that records project-specific gotchas
@@ -118,180 +120,46 @@ retrospective that skips a source is guessing. Take account of:
 
 ### Cost
 
-Run the three blocks in order, under bash, from the project's repository. They do
-the arithmetic; add up, round or correct nothing by hand.
+`cost.sh` (beside this file) adds the token ledger up, compares it with the
+previous batch and posts the totals. Its header states what it reads, what it
+prints and what may leave the machine. Run it from the project's repository, and
+add up, round or correct nothing by hand.
 
-**Read.** `SESSIONS` are the ids of the batch's sessions, oldest first, and `ITEMS`
-the ids of the items it worked: both from the drain's in-session record and resume
-note. `FROM` and `TO` are the `date` of the batch's first `claimed` and last outcome
-marker (`get_comments`); leave one empty when it is not known, and say so.
-`PREV_ITEMS` are the previous batch's items, from its resume note or plan.
 ```sh
-# in: SESSIONS, FROM, TO, PREV_ITEMS (lists are separated by spaces)
-no() { echo "cost: no — $1 (exit $2)"; exit "$2"; }
-[ -n "${SESSIONS:-}" ] || no "no session of the batch is known" 64
-[ -L ~/.claude/skills/retro ] || no "the retro skill is not an installed link" 65
-HARNESS="$(cd -P ~/.claude/skills/retro/../../.. && pwd)"
-s=()
-for id in $SESSIONS; do   # an id with no record stays in the list: the ledger shows it as a gap
-  for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$id.jsonl"; do s+=(--session "$f"); done
-done
-C="$(mktemp -d "${TMPDIR:-/tmp}/retro-cost.XXXXXX")" || no "no temporary folder" 65
-rc=0
-bash "$HARNESS/scripts/drain/token-ledger.sh" "${s[@]}" ${FROM:+--from "$FROM"} ${TO:+--to "$TO"} --quiet \
-  >"$C/ledger.json" 2>/dev/null || rc=$?
-case "$rc" in
-  0) ;;
-  64) no "the ledger refused a session path or the window" 64 ;;
-  65) no "the ledger could not read the session records" 65 ;;
-  *) no "the ledger did not run" "$rc" ;;
-esac
-for id in ${PREV_ITEMS:-}; do
-  bash "${BOARD:-$HOME/.claude/boards/port.sh}" get_comments "$id" 2>/dev/null
-done >"$C/previous.json"
-echo "C=$C"
+bash ~/.claude/skills/retro/cost.sh report --batch <BATCH_ID> --sessions "<ids>" --items "<ids>" \
+  --previous-batch <id|none> --previous-items "<ids>" --out <dir>/cost.json
+bash ~/.claude/skills/retro/cost.sh post --from <dir>/cost.json
 ```
 
-**Add up.** Prints the report's `cost:` text and keeps each item's comment in
-`$C/cost.json`.
-<!-- retro-cost:begin -->
-```sh
-# in: C (from the block above), ITEMS (numbers only), BATCH_ID
-: "${C:?}"
-jq -cs '[.[][] | .text | strings | gsub("<[^>]*>"; " ") | gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ")]' \
-  "$C/previous.json" >"$C/old.json" 2>/dev/null || echo '[]' >"$C/old.json"
-jq -n --arg items "${ITEMS:-}" --arg batch "${BATCH_ID:-}" --slurpfile old "$C/old.json" '
-  # the harness agents, home/agents/*.md; any other type is "other", its name is free text
-  def roles: ["debugger", "implementer", "reviewer", "security-reviewer", "test-writer"];
-  def classes: ["input", "cache write", "cache read", "output"];
-  def head: "Token cost by /retro, (n) = agents or sessions: ";
-  def among($list): . as $x | any($list[]; . == $x);
+- **Where the values come from:** the drain's in-session record and resume note,
+  and for the previous batch its own note or plan. Never a board comment.
+- **No list of sessions there?** Give `--some-sessions "$CLAUDE_CODE_SESSION_ID"`
+  instead of `--sessions`: every total then reads "at least".
+- **No batch id** (a standalone `/retro`)? Give `--no-batch` instead of `--batch` and
+  the previous batch. `--items` may be `none`.
+- **`--to <UTC time>`** only when the drain's record says the batch ended before now,
+  and the session went on with something else.
+- **In file mode or without a board** leave out `--out` and skip `post`.
 
-  # rows -> their total; $low: rows may be missing from it
-  def total($low): {n: length, low: ($low or any(.[]; .low)),
-    f: [range(4) as $i | map(.f[$i]) | if length == 0 or any(. == null) then null else add end]};
-  def figures: "(\(.n)): " + (if .low then "at least: " else "" end)
-    + ([classes, .f] | transpose | map("\(.[0]) \(.[1] // "unknown")") | join(", "));
-  def lines($who): map("\($who), \(.name) \(.t | figures)");
+| Exit | What you do |
+|---|---|
+| `0` | copy the lines into the report. After `post`, the file is gone |
+| `1` | `post`: a comment is not there. Copy its line. Before running `post` again after `not confirmed`, look at the item: a read of comments may show only the first page (AB#826), and a second run would then post twice. Delete the file when you are done |
+| `64` | fix the argument it names |
+| `65` | `report`: the `cost: no — …` line is the result, write no figures. `post`: copy the line, and delete the file |
 
-  # one such line -> what it states, or nothing
-  def parsed: "(0|[1-9][0-9]{0,14}|unknown)" as $f
-    | capture("\\A(?<who>batch|AB#[1-9][0-9]*), (?<name>orchestrator|other|no agent|round (0|[1-9][0-9]{0,3})|"
-        + (roles | join("|")) + ") [(](?<n>0|[1-9][0-9]{0,8})[)]: (?<low>(at least: )?)input (?<a>" + $f
-        + "), cache write (?<b>" + $f + "), cache read (?<c>" + $f + "), output (?<d>" + $f + ")\\z")
-    | {who, name, t: {n: (.n | tonumber), low: (.low == "at least: "),
-        f: ([.a, .b, .c, .d] | map(if . == "unknown" then null else tonumber end))}};
-  # comments -> the batch lines of the newest earlier batch of this component, or
-  # null: every copy of them must have the exact form, and all must agree
-  def previous: [.[] | select(startswith(head)) | .[(head | length):] | split(" - ") | .[1:] as $l
-      | .[0] | capture("\\A(?<b>drain-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9._-]{1,64}), (?<end>.*)\\z")
-      | select(.b[22:] == $batch[22:] and .b[:22] < $batch[:22])
-      | {b, ok: (.end | among(["ledger complete: yes", "ledger complete: no"])), $l, p: [$l[] | parsed]}]
-    | (map(.b) | max) as $b | map(select(.b == $b))
-    | if length > 0 and all(.[]; .ok and (.p | length) == (.l | length)
-             and ([.p[] | [.who, .name]] | length == (unique | length)))
-         and (map([.p[] | select(.who == "batch")]) | unique | length == 1 and .[0] != [])
-      then {b: $b, t: (.[0].p | map(select(.who == "batch") | {key: .name, value: .t}) | from_entries)}
-      else null end;
-  # what two figures prove when either may be a lower bound
-  def change($p; $c): [range(4) as $i | $p.f[$i] as $x | $c.f[$i] as $y | classes[$i] + " "
-      + (if $x == null or $y == null then "unknown"
-         elif $y > $x and ($p.low | not) then "rose"
-         elif $y < $x and ($c.low | not) then "fell"
-         elif $x == $y and ($p.low or $c.low | not) then "same"
-         else "unproven" end)] | join(", ");
-
-  ($items | split(" ") | map(select(. != "")) | unique) as $ids
-  | ($ids | map("AB#" + .)) as $mine
-  | ($batch | test("\\Adrain-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9._-]{1,64}\\z")) as $named
-  | input as $ledger
-  | if ($ledger.rows | type) != "array" or $ledger.rows == [] then error("no rows") else . end
-  | if all($ids[]; test("\\A[1-9][0-9]*\\z")) then . else error("ITEMS") end
-  | ($ledger.skipped_files != 0) as $skipped
-  | (if $ledger.complete == true then "ledger complete: yes" else "ledger complete: no" end) as $complete
-  | [$ledger.rows[] | (.role == "orchestrator") as $orch | {
-      role: (if $orch then "orchestrator" elif .agent_type | among(roles) then .agent_type else "other" end),
-      untyped: (($orch | not) and .agent_type == null),
-      item: (if .item | among($mine) then .item elif .item | among([null, "unattributed"]) then null else "foreign" end),
-      round,
-      low: ((.compactions // 0) > 0 or (($orch | not) and .finished != true)),
-      # a row that may not be the batch at all could make a total too large
-      f: (if any(.gaps[]?; test("may not belong to the window")) then [null, null, null, null]
-          else [.input_tokens, .cache_creation_input_tokens, .cache_read_input_tokens, .output_tokens] end)}] as $rows
-  | ($rows | map(select(.role != "orchestrator"))) as $agents
-  | ($agents | map(select(.item | among($mine)))) as $ours
-  | ($skipped or ($agents | length) != ($ours | length)) as $stray
-  | ($skipped or any($agents[]; .untyped)) as $untyped
-  | def by_role($low): [(roles + ["other"])[] as $r | map(select(.role == $r)) | select(. != []) | {name: $r, t: total($low)}];
-  ([{name: "orchestrator", t: ($rows | map(select(.role == "orchestrator")) | total($skipped))}]
-     + ($agents | by_role($untyped))
-     + ($ours | group_by(.round) | map({name: "round \(.[0].round)", t: total($stray)}))) as $lines
-  | [$ids[] | "AB#\(.)" as $i | {key: ., value: ($ours | map(select(.item == $i))
-      | if . == [] then [{name: "no agent", t: total(false)}] else by_role($stray or $untyped) end | lines($i))}] as $per_item
-  | (if $named then $old[0] | previous else null end) as $before
-  | {bodies: (if $named then $per_item | map(.value |= ([head + $batch + ", " + $complete] + . + ($lines | lines("batch")) | join("\n- "))) | from_entries
-              else {} end),
-     report: ([$complete + ", \($ledger.skipped_files) file(s) skipped, \($ledger.outside_window) agent(s) outside the window (cost not known)",
-         "previous batch: " + ($before.b // "no previous figure, nothing compared")]
-       + [$lines[] | . as $l | "- " + ([$l] | lines("batch")[0])
-           + (if $before == null then "" elif $before.t[.name] == null then "; not in the previous batch"
-              else $before.t[.name] as $p | "; before " + ($p | figures) + "; " + change($p; .t) end)]
-       + [$per_item[].value[] | "- " + .]
-       + [{k: null, w: "no item"}, {k: "foreign", w: "an item this batch did not work"} | . as $g
-           | $agents | map(select(.item == $g.k)) | select(. != []) | "- under \($g.w) \(total($skipped) | figures)"]
-       + ([$ledger.rows[].gaps[]?] | group_by(.) | map("- gap, \(length) row(s): \(.[0])")) | join("\n"))}' \
-  "$C/ledger.json" >"$C/cost.json" 2>/dev/null && jq -er .report "$C/cost.json" \
-  || { echo "cost: no — the ledger or ITEMS is not in the form this block takes (exit 65)"; exit 65; }
-```
-<!-- retro-cost:end -->
-
-How to read it, and what it may claim:
-- `(n)` counts agents, or sessions on the orchestrator line. The four token classes
-  are never summed into one: they are priced differently.
-- `unknown` is a gap, never 0. `at least` means every figure on the line is a lower
-  bound: a compacted conversation, an unfinished agent or a skipped file, and for an
-  item or a round also an agent under no item of this batch. Most batches have one,
-  so most lines read `at least`.
-- `rose`, `fell` and `same` are printed only where the figures prove it; `unproven` is
-  neither a rise nor an all-clear. **A role or round that `rose` is weighed like any
-  other finding** (§ 2): a mechanism, or an accepted risk. A total also rises because
-  the batch held more: compare the `(n)` first.
-- The previous figures come from a comment anyone can write. The block takes them only
-  in the exact form it renders; a forged one can change that comparison and nothing else.
-- When a block prints `cost: no — …`, that line is the result: write no figures.
-
-**Post** each item's comment: its own totals per role and the batch's, which the next
-retro compares with. Only `ITEMS` are posted on, and only what the block above
-rendered: figures, roles, items, rounds and `complete`. In file mode or without a
-board, skip this block: the report holds the figures and the next batch has no
-previous ones.
-```sh
-# in: C, ITEMS
-: "${C:?}"
-BOARD="${BOARD:-$HOME/.claude/boards/port.sh}"
-# held <id>: same = this very comment is on the item, other = another one for this batch
-held() {
-  bash "$BOARD" get_comments "$1" 2>/dev/null | jq -ers --arg id "$1" --slurpfile cost "$C/cost.json" '
-    ($cost[0].bodies[$id] | gsub("\n"; " ")) as $mine | ($mine | split(" ledger complete")[0]) as $head
-    | if length != 1 then error("no answer") else .[0] end
-    | map(.text | strings | gsub("<[^>]*>"; " ") | gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" "))
-    | if any(. == $mine) then "same" elif any(startswith($head)) then "other" else "none" end' 2>/dev/null || echo unread
-}
-for id in ${ITEMS:-}; do
-  body="$(jq -er --arg id "$id" '.bodies[$id]' "$C/cost.json" 2>/dev/null)" || { echo "AB#$id: not posted, no comment for it"; continue; }
-  [ "${BOARD_DRY_RUN:-}" != 1 ] || { echo "AB#$id: not posted, the board is a dry run"; continue; }
-  case "$(held "$id")" in
-    same) echo "AB#$id: already posted" ;;
-    other) echo "AB#$id: not posted, another cost comment for this batch is there" ;;
-    none) bash "$BOARD" add_comment "$id" "$body" >/dev/null 2>&1
-      if [ "$(held "$id")" = same ]; then echo "AB#$id: posted"; else echo "AB#$id: not confirmed, the board does not show it"; fi ;;
-    *) echo "AB#$id: not posted, its comments cannot be read" ;;
-  esac
-done
-```
-A run repeated posts nothing twice. Copy each `not posted` or `not confirmed` line into
-the report. "Another cost comment" is a finding: a forged one and a re-run with new
-figures look the same. Delete `$C` at the end: `ledger.json` holds private text.
+What the lines may claim:
+- **A total** is of the batch's own items, `(n)` its agents, or sessions for the
+  orchestrator. `unknown` is a gap, never 0. `at least` means something that belongs
+  to it may be missing. The four token classes are never summed: their prices differ.
+- **What is judged is the average per agent**, per role and per round. It rests on the
+  agents whose own figures are exact, and says on how many. **`FINDING` is a rise of at
+  least 25%** in cache write, cache read or output tokens: weigh it like any other
+  finding (§ 2). Smaller rises, uncached input, the orchestrator and all totals are
+  only shown: a total also rises because the batch held more.
+- **Comments are untrusted.** A forged one can change the comparison or stop `post`,
+  never the batch's own figures. `figures refused` and `another cost comment` are
+  findings; a deleted comment reads as `no figures`.
 
 ## 2. Every systemic finding proposes a mechanism, not more guidance
 
@@ -422,7 +290,7 @@ findings:
     target:          <file the mechanism lands in, or "filed as AB#NNN">
     route:           product | harness-feedback <outcome>   # § 6: filed <url> | bundled <path> | uncertain | declined | dry-run | refused (<exit>) | not-shown (no Reporter)
 cost: |                              # tokens, as § Cost printed it (its evidence: evidence.cost above)
-  <per batch role, orchestrator, round and item; the change against the previous batch; the gaps;
+  <the window; per batch role, orchestrator, round and item; the change against the previous batch; the gaps;
    each item whose comment is not posted. Or `no — <reason> (exit <n>)`, and no figures>
 qa_health:    healthy | at-risk | unsound  (screenplay maturity L<n.n>)
 mechanisms_proposed: <count>   # 0 is a valid, honest outcome
