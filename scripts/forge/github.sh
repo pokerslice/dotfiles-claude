@@ -536,7 +536,8 @@ _fgh_suites_in_reach() {
 # check run is left out when another of the same app and name meets both:
 #   - its workflow run is of the same workflow and event, and newer: its latest
 #     attempt started later, or in the same second under a higher run number;
-#   - its own job started no earlier (one with no start time has not started).
+#   - its own job started no earlier, or is pending with no start time. A job
+#     that ended without a start time replaces nothing.
 # The second keeps a result when the two listings disagree: a re-run can show in
 # the workflow runs while the check runs still hold the attempt before it.
 _fgh_drop_replaced() {
@@ -566,16 +567,23 @@ _fgh_drop_replaced() {
     *) return 1 ;;
   esac
   _dr_left="$(printf '%s\n%s\n' "$4" "$_dr_flows" | jq -s -c '
-      def replaces($x): .run != null and .run.workflow == $x.run.workflow and .run.event == $x.run.event
-        and [.run.began, .run.number] > [$x.run.began, $x.run.number]
-        and (.started == null or ($x.started != null and .started >= $x.started));
+      # The input is the runs of one app, name, workflow and event. They are
+      # taken one workflow run at a time, newest first, so that each is held
+      # against a summary of the newer ones and not against every other run.
+      def unreplaced:
+        foreach (group_by([.run.began, .run.number]) | reverse[]) as $tier ({};
+          {newer: .seen,
+           seen: {queued: (.seen.queued or any($tier[]; .started == null and .verdict == "pending")),
+                  latest: ([.seen.latest, $tier[].started] | max)}};
+          .newer as $newer | $tier[]
+          | select($newer.queued or (.started != null and $newer.latest >= .started) | not));
       (.[1] | map({key: (.suite | tostring), value: .}) | from_entries) as $of
       | .[0] | to_entries
       | map(.value + {at: .key, run: (if .value.app != null and .value.suite != null
                                       then $of[.value.suite | tostring] else null end)})
-      | group_by([.app, .name])
-      | map(. as $named | map(. as $x | select($x.run == null or (any($named[]; replaces($x)) | not))))
-      | (add // []) | sort_by(.at)')" || _dr_left=""
+      | map(select(.run == null))
+        + [ map(select(.run != null)) | group_by([.app, .name, .run.workflow, .run.event])[] | unreplaced ]
+      | sort_by(.at)')" || _dr_left=""
   if [ -z "$_dr_left" ]; then
     _fgh_checks_misshapen "$2" "the workflow runs"
     return 1

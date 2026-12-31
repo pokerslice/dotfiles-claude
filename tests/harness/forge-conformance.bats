@@ -2629,6 +2629,62 @@ listed() { jq -r '[.checks[] | "\(.name)=\(.verdict)"] | join(" ")' "$TMP/out"; 
   [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
 }
 
+@test "AB1065: a newer job with no start time replaces an older run only while it is pending" {
+  local flows old undated row end want
+  flows="$(page workflow_runs 2 "$(wf 102 2 7 pull_request 256 "$AT10")" "$(wf 101 1 7 pull_request 250 "$AT6")")"
+  old="$(cr 11 build failure 1 "$AT6")"
+  # Ended, and listed with no start time: it replaces nothing.
+  for row in skipped@skipped neutral@skipped success@passing; do
+    IFS=@ read -r end want <<<"$row"
+    rest_gh
+    echo "$flows" >"$TMP/r/workflows"
+    page check_runs 2 "$(cr 12 build "$end" 2)" "$old" >"$TMP/r/runs"
+    rest_checks
+    [ "$rc" -eq 0 ]
+    [ "$(listed)" = "build=$want build=failing" ] || { echo "$end: $(listed)"; return 1; }
+    [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+  done
+  # Queued, it has not started: it replaces, an older run with no start time too.
+  undated="$(cr 11 build failure 1)"
+  for row in "$old" "$undated"; do
+    rest_gh
+    echo "$flows" >"$TMP/r/workflows"
+    page check_runs 2 "$(cr 12 build queued 2)" "$row" >"$TMP/r/runs"
+    rest_checks
+    [ "$rc" -eq 0 ]
+    [ "$(listed)" = "build=pending" ] || { echo "queued over $row: $(listed)"; return 1; }
+  done
+  # An older run with no start time is not replaced by a job that has ended.
+  rest_gh
+  echo "$flows" >"$TMP/r/workflows"
+  page check_runs 2 "$(cr 12 build success 2 "$AT10")" "$undated" >"$TMP/r/runs"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(listed)" = "build=passing build=failing" ]
+}
+
+@test "AB1065: a check run is held against every newer workflow run, not only the next or the newest" {
+  local row starts one two three newest want
+  # <start hour of the job in the oldest run> <middle> <newest, or queued> @ <kept>
+  for row in '10 08 12@passing' '10 12 06@passing passing' '10 06 queued@pending'; do
+    IFS=@ read -r starts want <<<"$row"
+    read -r one two three <<<"$starts"
+    if [ "$three" = queued ]; then
+      newest="$(cr 13 build queued 3)"
+    else
+      newest="$(cr 13 build success 3 "2026-12-28T$three:00:00Z")"
+    fi
+    rest_gh
+    page check_runs 3 "$(cr 11 build failure 1 "2026-12-28T$one:00:00Z")" \
+      "$(cr 12 build success 2 "2026-12-28T$two:00:00Z")" "$newest" >"$TMP/r/runs"
+    page workflow_runs 3 "$(wf 101 1 7 pull_request 250 "$AT6")" "$(wf 102 2 7 pull_request 256 "$AT10")" \
+      "$(wf 103 3 7 pull_request 257 "$AT12")" >"$TMP/r/workflows"
+    rest_checks
+    [ "$rc" -eq 0 ]
+    [ "$(jq -r '[.checks[].verdict] | join(" ")' "$TMP/out")" = "$want" ] || { echo "$row: $(listed)"; return 1; }
+  done
+}
+
 # replaced_rest_gh — rest_gh holding one failed run that a newer one replaced.
 replaced_rest_gh() {
   rest_gh

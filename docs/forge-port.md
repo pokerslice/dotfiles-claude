@@ -337,8 +337,10 @@ The `github` adapter reads over REST: the proposal's head commit (`pulls/{id}`),
 that commit's check runs (`commits/{sha}/check-runs`, `filter=latest`), commit
 statuses (`commits/{sha}/status`) and number of check suites
 (`commits/{sha}/check-suites`), then the head again. That is five requests when
-each listing is one page, which counts for a caller that polls. The id must be a
-pull request number: a branch name or a URL is refused before any request.
+each listing is one page, six when the workflow runs are read too (see Replaced
+runs), after the `gh auth status` probe; this counts for a caller that polls.
+The id must be a pull request number: a branch name or a URL is refused before
+any request.
 
 | GitHub says | per-check verdict |
 |---|---|
@@ -352,10 +354,12 @@ pull request number: a branch name or a URL is refused before any request.
   than one suite, the adapter also reads the commit's workflow runs
   (`actions/runs?head_sha={sha}`). It leaves out a check run when another of the
   same app and name is from a newer run of the same workflow and event, and that
-  job started no earlier. The newer run is the one whose latest attempt started
-  later (then the one with the higher run number), so an older run that is run
-  again becomes the newer one. As a result:
+  job started no earlier, or is pending with no start time. The newer run is the
+  one whose latest attempt started later (then the one with the higher run
+  number), so an older run that is run again becomes the newer one. As a result:
   - while the newer run's job is queued or running, the check is `pending`;
+  - a newer run whose job is skipped replaces a failure, and runs of two
+    proposals on one commit fold together, both as in `gh pr checks`;
   - a job the newer run does not list keeps the older run's result, as in
     `gh pr checks`;
   - a check run of another app, workflow or event, or whose suite matches no
@@ -472,7 +476,9 @@ recognise, is `failing`. On GitHub a check that ended as `STARTUP_FAILURE`,
 the check results it returns per proposal in a list (GitHub's rollup does), so
 a proposal with many checks can list as `passing` while a check past the cap
 failed. `land_proposal` never reads it: the landing gate reads `get_checks` for
-the one proposal it lands.
+the one proposal it lands. On GitHub the list also counts
+[replaced runs](#get_checks-on-github), so its verdict can differ from that of
+`get_checks`.
 
 **The port validates the adapter's answer.** A document that is not the shape
 above — not exactly one JSON document, a non-boolean `truncated` or
