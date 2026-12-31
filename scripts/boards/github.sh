@@ -135,11 +135,11 @@ _gh_require_read_auth() {
 # Anything else is FAILED (exit 2) BEFORE any gh/transport call: the id reaches
 # `gh api graphql -F n=<id>`, where a value starting with `@` makes gh read a FILE and
 # a leading `-` can be taken for a flag. Reject, never "clean up" and use. The id is
-# untrusted, so it is flattened before it is echoed.
+# untrusted, so it is shown only through _gh_shown.
 _gh_require_numeric_id() {
   case "${1-}" in
     ''|*[!0-9]*)
-      echo "  ERROR: $2 — work item id must be a plain integer (digits only), got '$(sanitize_untrusted_text "${1-}")'; refusing before any request" >&2
+      echo "  ERROR: $2 — work item id must be a plain integer (digits only), got $(_gh_quoted "$(_gh_shown "${1-}")"); refusing before any request" >&2
       return 2 ;;
   esac
   return 0
@@ -163,7 +163,9 @@ _gh_show_err() {
   echo "    $(_gh_shown "$(LC_ALL=C tr -d '\000' <"$1")")" >&2
 }
 
-# _gh_gql — run a GraphQL query/mutation. Classifies "not found" as skip(1).
+# _gh_gql — run a GraphQL query/mutation. Classifies "not found" as skip(1), but
+# not when the answer holds the issue or node that was read: then the error is
+# about something in it, and the read is FAILED (2).
 # Usage: _gh_gql <output_file> <context> -f query='...' [-f/-F var=val ...]
 _gh_gql() {
   local out_file="$1" context="$2"; shift 2
@@ -171,7 +173,8 @@ _gh_gql() {
   if gh api graphql "$@" >"$out_file" 2>"$err_file"; then
     rm -f "$err_file"; return 0
   fi
-  if grep -qiE "could not resolve to|NOT_FOUND|Could not resolve a node" "$err_file"; then
+  if grep -qiE "could not resolve to|NOT_FOUND|Could not resolve a node" "$err_file" \
+    && ! jq -es 'any(.[]; .data.repository.issue // .data.node | type == "object")' "$out_file" >/dev/null 2>&1; then
     echo "  WARN: $context — not found, skipping" >&2
     rm -f "$err_file"; return 1
   fi
@@ -486,7 +489,7 @@ _gh_link_order() {
     return 0
   fi
 
-  local f rc=0 answer first_node second_node todo
+  local f answer first_node second_node todo
   f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")" || { echo "  ERROR: link_items: cannot allocate temp file" >&2; return 2; }
   trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   answer="$(_gh_blockers "$f" "read the order of #$first" n="$first")" || return $?
@@ -522,17 +525,28 @@ _gh_link_order() {
     todo="$todo${todo:+${more:+$'\n'}}$more"
   done
 
-  _gh_gql "$f" "record that #$first lands before #$second" \
+  _gh_write "$f" "$at" .data.addBlockedBy.issue.number "$second" \
     -f query='mutation($i:ID!,$b:ID!){addBlockedBy(input:{issueId:$i,blockingIssueId:$b}){issue{number}}}' \
-    -f i="$second_node" -f b="$first_node" || rc=$?
-  [ "$rc" -ne 2 ] || _gh_write_not_done "$at"
-  return "$rc"
+    -f i="$second_node" -f b="$first_node" || return $?
 }
 
-# _gh_write_not_done <what> — the diagnostic for a mutation that exited 2:
-# GitHub may have refused it, or done it and the answer was lost.
-_gh_write_not_done() {
-  echo "  ERROR: $1 — the write did not report success (see the error above). After a timeout or a server error its outcome is unknown: read the relations again before retrying." >&2
+# _gh_write <output_file> <what> <jq path> <json value> -f query=... — _gh_gql for
+# a mutation of link_items or unlink_items. It is done (0) only when the answer
+# is one document that names what was changed: <jq path> is <json value>.
+# GitHub's schema lets the issue or item there be null even after a write that
+# worked. That cannot be told from a lost answer, so it is FAILED too.
+# Exit: 0 done, 1 not found and no payload in the answer, 2 anything else, with
+# the outcome called unknown: GitHub may have refused the write, or done it.
+_gh_write() {
+  local file="$1" what="$2" path="$3" value="$4" rc=0; shift 4
+  _gh_gql "$file" "$what" "$@" || rc=$?
+  case "$rc" in
+    0) jq -es --argjson v "$value" "$_GH_JQ_ANSWER""one | $path == \$v" "$file" >/dev/null 2>&1 \
+         || { echo "  ERROR: $what — GitHub's answer does not name what was changed" >&2; rc=2; } ;;
+    1) ! jq -es 'any(.[].data[]?; . != null)' "$file" >/dev/null 2>&1 || rc=2 ;;
+  esac
+  [ "$rc" -ne 2 ] || echo "  ERROR: $what — the write was not confirmed (see above). Unless GitHub refused it, its outcome is unknown: read the relations again before retrying." >&2
+  return "$rc"
 }
 
 # _adapter_link_items <from_id> <to_id> <link_type>
@@ -571,7 +585,7 @@ _adapter_link_items() {
       pnode="$(_gh_issue_node "$parent_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
       cnode="$(_gh_issue_node "$child_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
       local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
-      _gh_gql "$f" "add sub-issue #$child_num under #$parent_num" \
+      _gh_write "$f" "link_items #$from -> #$to ($type)" .data.addSubIssue.issue.number "$parent_num" \
         -f query='mutation($p:ID!,$c:ID!){addSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}' \
         -f p="$pnode" -f c="$cnode" || return $?
       ;;
@@ -579,22 +593,27 @@ _adapter_link_items() {
       # Record on the "from" (Story) item's Satisfies field; append if present.
       # The text is read from the very item that is written, and a read that is
       # not that item with its text (null: empty) is FAILED: taken as empty, the
-      # references already there would be overwritten.
+      # references already there would be overwritten. It is read by name but
+      # written by id, and another name answers null too: so the field with that
+      # id must have the name.
       local item rc=0; item="$(_gh_item_id "$from")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
       local cur f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
       if ! _gh_gql "$f" "read Satisfies for #$from" \
-          -f query='query($i:ID!){node(id:$i){... on ProjectV2Item{id fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}' \
-          -f i="$item" \
-        || ! cur="$(jq -rs --arg i "$item" "$_GH_JQ_ANSWER"'one | .data.node
+          -f query='query($i:ID!,$f:ID!){node(id:$i){... on ProjectV2Item{id fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}} field:node(id:$f){... on ProjectV2Field{name}}}' \
+          -f i="$item" -f f="${GH_FIELD_SATISFIES_ID:-}" \
+        || ! cur="$(jq -rs --arg i "$item" "$_GH_JQ_ANSWER"'one | .data
+            | if .field.name == "Satisfies" then .node else error("not the field that is written") end
             | if node_id == $i and has("fieldValueByName") then .fieldValueByName else error("not the item") end
             | if . == null then "" elif has("text") then (.text // "") else error("not a text") end
             | if type == "string" then . else error("not a text") end' "$f" 2>/dev/null)"; then
-        echo "  ERROR: link_items #$from -> #$to (Satisfies) — could not read what the Satisfies field holds; nothing written" >&2
+        echo "  ERROR: link_items #$from -> #$to (Satisfies) — could not read what the Satisfies field holds (the field with the id GH_FIELD_SATISFIES_ID must be a text field named Satisfies); nothing written" >&2
         return 2
       fi
       local ref="#$to"
       if [ -n "$cur" ] && ! printf '%s' "$cur" | grep -qw "$ref"; then ref="$cur $ref"; elif [ -n "$cur" ]; then ref="$cur"; fi
-      _gh_set_text "$item" "$GH_FIELD_SATISFIES_ID" "$ref" || return $?
+      _gh_write "$f" "link_items #$from -> #$to (Satisfies)" .data.updateProjectV2ItemFieldValue.projectV2Item.id "$(_gh_quoted "$item")" \
+        -f query='mutation($p:ID!,$i:ID!,$f:ID!,$v:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{text:$v}}){projectV2Item{id}}}' \
+        -f p="$GITHUB_PROJECT_ID" -f i="$item" -f f="$GH_FIELD_SATISFIES_ID" -f v="$ref" || return $?
       ;;
     Related)
       gh issue comment "$from" --repo "$GITHUB_OWNER/$GITHUB_REPO" --body "Related to #$to" >/dev/null 2>&1 \
@@ -1084,16 +1103,18 @@ _adapter_unlink_items() {
   # Both kinds hang off one issue that is read (#to), and name another (#from):
   # the sub-issue and its parent, or the later issue and one it is blocked by.
   # So Successor(a,b) is read as Predecessor(b,a). $sel selects the others.
-  local sel other='id number repository{nameWithOwner}' mutation what type_lc
+  # $wrote is the mutation, $changed the issue its answer names.
+  local sel other='id number repository{nameWithOwner}' mutation wrote changed what type_lc
   type_lc="$(_gh_lower "$type")"
   case "$type_lc" in
     parent.)
-      type=Parent sel="parent{$other}" what="a sub-issue of"
+      type=Parent sel="parent{$other}" what="a sub-issue of" wrote=removeSubIssue changed="$from"
       mutation='mutation($p:ID!,$c:ID!){removeSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}' ;;
     predecessor.|successor.)
-      type=Predecessor sel="blockedBy(first:100){totalCount nodes{$other}}" what="blocked by"
+      type=Predecessor sel="blockedBy(first:100){totalCount nodes{$other}}" what="blocked by" wrote=removeBlockedBy
       mutation='mutation($p:ID!,$c:ID!){removeBlockedBy(input:{issueId:$c,blockingIssueId:$p}){issue{number}}}'
-      if [ "$type_lc" = successor. ]; then local swap="$from"; from="$to"; to="$swap"; fi ;;
+      if [ "$type_lc" = successor. ]; then local swap="$from"; from="$to"; to="$swap"; fi
+      changed="$to" ;;
     related.)
       echo "  UNSUPPORTED: unlink_items Related is not supported on the github adapter — a Related link there is a cross-reference comment, not a relation that can be removed" >&2
       return 2 ;;
@@ -1156,9 +1177,6 @@ _adapter_unlink_items() {
   cnode="$(printf '%s' "$verdict" | jq -r '.c')"
   # The mutation's answer reuses $f (the read is consumed), so the one RETURN
   # trap above covers every temp file this function makes.
-  rc=0
-  _gh_gql "$f" "remove the $type link #$from -> #$to" \
-    -f query="$mutation" -f p="$pnode" -f c="$cnode" || rc=$?
-  [ "$rc" -ne 2 ] || _gh_write_not_done "unlink_items #$from -> #$to ($type)"
-  return "$rc"
+  _gh_write "$f" "unlink_items #$from -> #$to ($type)" ".data.$wrote.issue.number" "$changed" \
+    -f query="$mutation" -f p="$pnode" -f c="$cnode" || return $?
 }

@@ -80,7 +80,7 @@ printf '200'
 SH
   cat >"$STUBDIR/gh" <<'SH'
 #!/bin/bash
-argv="$*" o="" r="" n="" i="" queries=0
+argv="$*" o="" r="" n="" i="" p="" f="" queries=0
 unknown() { printf 'gh unknown %s\n' "${1//$'\n'/ }" >>"$STUB_LOG"; exit 1; }
 [ -z "${GH_HOST-}${GH_REPO-}" ] || unknown "GH_HOST or GH_REPO"
 if [ "$1 $2" = "api graphql" ]; then
@@ -89,7 +89,7 @@ if [ "$1 $2" = "api graphql" ]; then
     case "$1" in -f|-F) ;; *) unknown "api graphql option ${1%%=*}" ;; esac
     # gh reads the value of -F from a file when it starts with '@'.
     case "$1 ${2-}" in "-F "*=@*) unknown "api graphql -F from a file" ;; *=*) ;; *) unknown "api graphql $1 without key=value" ;; esac
-    case "$2" in query=*) queries=$((queries + 1)) ;; o=*) o="${2#o=}" ;; r=*) r="${2#r=}" ;; n=*) n="${2#n=}" ;; i=*) i="${2#i=}" ;; esac
+    case "$2" in query=*) queries=$((queries + 1)) ;; o=*) o="${2#o=}" ;; r=*) r="${2#r=}" ;; n=*) n="${2#n=}" ;; i=*) i="${2#i=}" ;; p=*) p="${2#p=}" ;; f=*) f="${2#f=}" ;; esac
     shift 2
   done
   [ "$queries" -eq 1 ] || unknown "api graphql with $queries queries"
@@ -97,13 +97,21 @@ fi
 printf 'gh %s\n' "${argv//$'\n'/ }" >>"$STUB_LOG"
 case "$argv" in
   "auth status"|"issue comment "*) exit 0 ;;
-  "api graphql "*mutation*) [ -z "${STUB_WRITE_FAIL-}" ] || { echo "HTTP 502: Bad Gateway" >&2; exit 1; }; echo '{"data":{}}' ;;
-  # A Project item by its node id: its Satisfies text, or STUB_ITEM_TEXT, the
-  # whole answer (DOWN: a 502).
+  "api graphql "*mutation*) [ -z "${STUB_WRITE_FAIL-}" ] || { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
+    # The answer names what was changed; STUB_WRITE_ANSWER is another whole answer.
+    [ -z "${STUB_WRITE_ANSWER+x}" ] || { printf '%s' "$STUB_WRITE_ANSWER"; exit 0; }
+    case "$argv" in
+      *"{addBlockedBy("*) printf '{"data":{"addBlockedBy":{"issue":{"number":%s}}}}\n' "${i##*#}" ;;
+      *"{addSubIssue("*) printf '{"data":{"addSubIssue":{"issue":{"number":%s}}}}\n' "${p##*#}" ;;
+      *) printf '{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"%s"}}}}\n' "$i" ;;
+    esac ;;
+  # A Project item by its node id, no Satisfies text yet, and the name of the
+  # field asked about; or STUB_ITEM_TEXT, the whole answer (DOWN: a 502).
   "api graphql "*"node(id:"*)
     case "${STUB_ITEM_TEXT-}" in
       DOWN) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
-      "") printf '{"data":{"node":{"id":"%s","fieldValueByName":null}}}\n' "$i" ;;
+      "") case "$argv" in *'field:node(id:$f){... on ProjectV2Field{name}}'*" f=PVTF_satisfies"*) f=Satisfies ;; esac
+          printf '{"data":{"node":{"id":"%s","fieldValueByName":null},"field":{"name":"%s"}}}\n' "$i" "$f" ;;
       EMPTY) ;;
       *) printf '%s\n' "$STUB_ITEM_TEXT" ;;
     esac ;;
@@ -640,12 +648,12 @@ ROWS
 links_satisfies_text() { sed -n 's/^gh api graphql .*updateProjectV2ItemFieldValue.* -f v=//p' "$CASE_DIR/log"; }
 
 @test "AB#1135: github Satisfies adds to what the field holds, and writes nothing when it cannot read it" {
-  local item text want left
+  local item text want left named='"field":{"name":"Satisfies"}'
   links_case "$BOARDS" github
   item="PVTI_$(links_config GITHUB_OWNER)/$(links_config GITHUB_REPO)#7"
   while IFS='|' read -r text want; do
     : >"$CASE_DIR/log"
-    links_port STUB_ITEM_TEXT="{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":$text}}}" link_items 07 09 Satisfies
+    links_port STUB_ITEM_TEXT="{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":$text},$named}}" link_items 07 09 Satisfies
     [ "$rc" -eq 0 ] && [ "$(links_satisfies_text)" = "$want" ] || { echo "$text: exited $rc, wrote '$(links_satisfies_text)': $(cat "$CASE_DIR/err")"; return 1; }
   done <<'ROWS'
 null|#9
@@ -656,9 +664,14 @@ null|#9
 {"text":"#99"}|#99 #9
 ROWS
 
-  for text in DOWN EMPTY 'not json' '{}' '{"data":{"node":null}}' "{\"data\":{\"node\":{\"id\":\"$item\"}}}" \
-      '{"data":{"node":{"id":"PVTI_other","fieldValueByName":null}}}' "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":{}}}}" \
-      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":{\"text\":7}}}}"; do
+  # The last four: the field that is written has another name, or no text field has its id.
+  for text in DOWN EMPTY 'not json' '{}' "{\"data\":{\"node\":null,$named}}" "{\"data\":{\"node\":{\"id\":\"$item\"},$named}}" \
+      "{\"data\":{\"node\":{\"id\":\"PVTI_other\",\"fieldValueByName\":null},$named}}" "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":{}},$named}}" \
+      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":{\"text\":7}},$named}}" \
+      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":null},\"field\":{\"name\":\"Covers\"}}}" \
+      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":{\"text\":\"#11\"}},\"field\":{\"name\":\"Covers\"}}}" \
+      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":null},\"field\":{}}}" \
+      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":null},\"field\":null}}"; do
     : >"$CASE_DIR/log"
     links_port STUB_ITEM_TEXT="$text" link_items 7 9 Satisfies
     [ "$rc" -eq 2 ] && [ -z "$(links_observe_github)" ] || { echo "$text: exited $rc, wrote '$(links_observe_github)'"; return 1; }
@@ -670,6 +683,33 @@ ROWS
   links_port STUB_WRITE_FAIL=1 link_items 7 9 Satisfies
   left="$(find "$CASE_DIR" -name 'board-github*')"
   [ "$rc" -eq 2 ] && [ -z "$left" ] || { echo "a failed write exited $rc, left '$left'"; return 1; }
+}
+
+@test "AB#1135: github asks for the name of the very field that it writes a Satisfies reference to" {
+  links_case "$BOARDS" github
+  # The stub calls no other field Satisfies.
+  links_port GH_FIELD_SATISFIES_ID=PVTF_other link_items 7 9 Satisfies
+  [ "$rc" -eq 2 ] && [ -z "$(links_observe_github)" ] || { echo "exited $rc, wrote '$(links_observe_github)'"; return 1; }
+  grep -q 'could not read .*Satisfies.*nothing written' "$CASE_DIR/err" || { cat "$CASE_DIR/err"; return 1; }
+}
+
+@test "AB#1135: github link_items is PERFORMED only when GitHub's answer names what was changed" {
+  local type answer
+  links_case "$BOARDS" github
+  while read -r type answer; do
+    links_port STUB_WRITE_ANSWER="$answer" link_items 7 9 "$type"
+    [ "$rc" -eq 2 ] || { echo "$type '$answer' exited $rc"; return 1; }
+    grep -q "link_items #7 -> #9 ($type) .*outcome is unknown" "$CASE_DIR/err" || { echo "$type '$answer': $(cat "$CASE_DIR/err")"; return 1; }
+  done <<'ROWS'
+Parent
+Parent {"data":{"addSubIssue":null}}
+Parent {"data":{"addSubIssue":{"issue":null}}}
+Parent {"data":{"addSubIssue":{"issue":{"number":9}}}}
+Child {"data":{"addSubIssue":{"issue":{"number":7}}}}
+Satisfies
+Satisfies {"data":{"updateProjectV2ItemFieldValue":null}}
+Satisfies {"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PVTI_other"}}}}
+ROWS
 }
 
 # links_utf8_locale — a UTF-8 locale of this machine, or nothing.

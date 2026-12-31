@@ -124,11 +124,11 @@ _require_read_auth() {
 # _require_numeric_id <id> <op> — a work-item id is a plain non-negative integer.
 # Anything else is FAILED (exit 2) BEFORE any auth probe or request: the id is spliced
 # into the request URL, so a non-numeric value is rejected, never "cleaned up" and used.
-# The id is untrusted, so it is flattened before it is echoed.
+# The id is untrusted, so it is shown only through _azdo_shown.
 _require_numeric_id() {
   case "${1-}" in
     ''|*[!0-9]*)
-      echo "  ERROR: $2 — work item id must be a plain integer (digits only), got '$(sanitize_untrusted_text "${1-}")'; refusing before any request" >&2
+      echo "  ERROR: $2 — work item id must be a plain integer (digits only), got $(_azdo_quoted "$(_azdo_shown "${1-}")"); refusing before any request" >&2
       return 2 ;;
   esac
   return 0

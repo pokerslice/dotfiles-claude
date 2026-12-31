@@ -718,7 +718,8 @@ azdo_item() {
 # gh_setup — configure and source the adapter, and install a gh stub that
 # reports a logged-in session, answers the labels query from $STUB_LABELS and
 # the parent query from $STUB_PARENT (a file holding just NOT_FOUND answers as
-# gh does for a missing issue: an error, exit 1), accepts removeSubIssue and
+# gh does for a missing issue: an error, exit 1), accepts removeSubIssue from #4
+# (STUB_REMOVED, when set, is the answer) and
 # `issue edit`, and logs every call's argv (one per line) to $STUB_LOG.
 gh_setup() {
   export GITHUB_OWNER=Dummy-Owner GITHUB_REPO=dummy-repo GITHUB_PROJECT_ID=PVT_dummy BOARD_PLATFORM=github
@@ -732,12 +733,13 @@ gh_setup() {
   cat >"$STUBDIR/gh" <<'SH'
 #!/bin/bash
 printf '%s\n' "$*" >>"$STUB_LOG"
+removed='{"data":{"removeSubIssue":{"issue":{"number":4}}}}'
 case "$1 $2" in
   "auth status") exit 0 ;;
   "issue edit") [ -z "${STUB_EDIT_FAIL:-}" ] || exit 1; exit 0 ;;
   "api graphql")
     case "$*" in
-      *removeSubIssue*) echo '{"data":{"removeSubIssue":{"issue":{"number":1}}}}'; exit 0 ;;
+      *removeSubIssue*) echo "${STUB_REMOVED-"$removed"}"; exit 0 ;;
       *labels*) src="$STUB_LABELS" ;;
       *parent*) src="$STUB_PARENT" ;;
       *) echo "unexpected query" >&2; exit 1 ;;
@@ -889,10 +891,13 @@ gh_live() { PATH="$STUBDIR:$PATH" run --separate-stderr "$@"; }
 #   STUB_MORE     how many links of each list are counted but not in its nodes
 #   STUB_REPO     what the repository is called now
 #   STUB_PROJECT  the Project the issue is in, none when empty
-#   STUB_WRITE    DOWN: a mutation fails with STUB_ERROR (a 502)
+#   STUB_WRITE    DOWN: a mutation fails with STUB_ERROR (a 502). Anything else
+#                 is the whole answer to a mutation (as in STUB_NODE), once done
+#   STUB_PARTIAL  an error that comes with every answer that holds an issue, and
+#                 with STUB_WRITE's answer
 gh_order_setup() {
   gh_setup
-  export STUB_ORDER="${BATS_TEST_TMPDIR}/order.txt" STUB_NODE="" STUB_ISSUE="" STUB_MORE=0 STUB_WRITE=""
+  export STUB_ORDER="${BATS_TEST_TMPDIR}/order.txt" STUB_NODE="" STUB_ISSUE="" STUB_MORE=0 STUB_WRITE="" STUB_PARTIAL=""
   export STUB_REPO=dummy-owner/Dummy-Repo STUB_PROJECT=PVT_dummy STUB_ERROR="HTTP 502: Bad Gateway"
   printf '%s\n' "$@" | tr ':' ' ' | grep . >"$STUB_ORDER" || true
   cat >"$STUBDIR/gh" <<'SH'
@@ -904,22 +909,25 @@ q="" n="" i="" b="" p="" c=""
 for a in "$@"; do
   case "$a" in query=*) q="${a#*=}" ;; n=*) n="${a#*=}" ;; i=*) i="${a#*=}" ;; b=*) b="${a#*=}" ;; p=*) p="${a#*=}" ;; c=*) c="${a#*=}" ;; esac
 done
+partial() { [ -z "$STUB_PARTIAL" ] || { printf '%s\n' "$STUB_PARTIAL" >&2; exit 1; }; }
 canned() {
   case "$1" in
     DOWN) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
     GONE) echo "GraphQL: Could not resolve to a node with the global id of '$i'." >&2; exit 1 ;;
     EMPTY) ;;
     BLANK) printf ' \n' ;;
-    *) printf '%s' "$1" ;;
+    *) printf '%s' "$1"; partial ;;
   esac
   exit 0
 }
+# done_as <mutation> <issue number> — the mutation's answer: the issue it names.
+done_as() { [ -z "$STUB_WRITE" ] || canned "$STUB_WRITE"; echo '{"data":{"'"$1"'":{"issue":{"number":'"$2"'}}}}'; exit 0; }
 case "$q" in mutation*) [ "$STUB_WRITE" != DOWN ] || { printf '%s\n' "$STUB_ERROR" >&2; exit 1; } ;; esac
 case "$q" in
   mutation*"{addBlockedBy(input:{issueId:\$i,blockingIssueId:\$b})"*)
-    echo "${b#I_} ${i#I_}" >>"$STUB_ORDER"; echo '{"data":{}}'; exit 0 ;;
+    echo "${b#I_} ${i#I_}" >>"$STUB_ORDER"; done_as addBlockedBy "${i#I_}" ;;
   mutation*"{removeBlockedBy(input:{issueId:\$c,blockingIssueId:\$p})"*)
-    grep -vx "${p#I_} ${c#I_}" "$STUB_ORDER" >"$STUB_ORDER.new"; mv "$STUB_ORDER.new" "$STUB_ORDER"; echo '{"data":{}}'; exit 0 ;;
+    grep -vx "${p#I_} ${c#I_}" "$STUB_ORDER" >"$STUB_ORDER.new"; mv "$STUB_ORDER.new" "$STUB_ORDER"; done_as removeBlockedBy "${c#I_}" ;;
   mutation*) echo "unexpected mutation" >&2; exit 1 ;;
   *"node(id:"*) [ -z "$STUB_NODE" ] || canned "$STUB_NODE"; n="${i#I_}" ;;
   *) [ "$n" != "${STUB_ISSUE%% *}" ] || canned "${STUB_ISSUE#* }" ;;
@@ -940,6 +948,7 @@ jq -Rn --argjson n "$n" --argjson more "$STUB_MORE" --arg repo "$STUB_REPO" --ar
       blocking: ([$o[] | select(.[0] == $n) | .[1] | issue] | listed($after))}
   | if $own then . else del(.repository) end
   | {data: {repository: {issue: .}, node: .}}' "$STUB_ORDER"
+partial
 SH
 }
 order_links() { sort "$STUB_ORDER" | tr ' \n' ':,'; }
@@ -1236,6 +1245,81 @@ JSON
     [ "$status" -eq 2 ] || { echo "$op exited $status"; return 1; }
     [[ "$stderr" == *"HTTP 502"*"outcome is unknown"* ]] || { echo "$op: $stderr"; return 1; }
   done
+}
+
+@test "REQ-509: github — a write is PERFORMED only when GitHub's answer is one document naming the issue that was changed" {
+  gh_order_setup
+  local op name issue body gone="GraphQL: Could not resolve to an Issue." # what gh says of a missing one
+  # The issue named is the later one, #5, whichever end is given first.
+  while read -r name op; do
+    for body in EMPTY BLANK 'not json' '{}' '{"data":null}' '{"data":{}}' "{\"data\":{\"$name\":null}}" "{\"data\":{\"$name\":{\"issue\":null}}}" \
+        "{\"data\":{\"$name\":{\"issue\":{\"number\":4}}}}" "{\"data\":{\"$name\":{\"issue\":{\"number\":\"5\"}}}}" \
+        "{\"data\":{\"other\":{\"issue\":{\"number\":5}}}}" "{\"data\":{\"$name\":{\"issue\":{\"number\":5}}}}{}"; do
+      if [ "$name" = addBlockedBy ]; then : >"$STUB_ORDER"; else echo "4 5" >"$STUB_ORDER"; fi
+      export STUB_WRITE="$body"
+      # shellcheck disable=SC2086  # an operation and its arguments
+      gh_live $op
+      [ "$status" -eq 2 ] && [[ "$stderr" == *"outcome is unknown"* ]] || { echo "$op, '$body': exited $status: $stderr"; return 1; }
+    done
+  done <<'ROWS'
+addBlockedBy _adapter_link_items 4 5 Predecessor
+addBlockedBy _adapter_link_items 5 4 Successor
+removeBlockedBy _adapter_unlink_items 4 5 Predecessor
+removeBlockedBy _adapter_unlink_items 5 4 Successor
+ROWS
+
+  # "Not found" is DECLINED when GitHub did nothing (a null payload), not when
+  # its answer holds one.
+  for issue in 'null:1' '{"issue":null}:2'; do
+    : >"$STUB_ORDER"
+    export STUB_WRITE="{\"data\":{\"addBlockedBy\":${issue%:*}},\"errors\":[{}]}"
+    # Only the write's answer comes with the error.
+    export STUB_PARTIAL="$gone"
+    sed -i.bak 's/^partial$/:/' "$STUBDIR/gh"
+    gh_live _adapter_link_items 4 5 Predecessor
+    [ "$status" -eq "${issue##*:}" ] || { echo "$issue exited $status: $stderr"; return 1; }
+  done
+
+  # A sub-issue's removal names the parent, #4.
+  gh_setup
+  echo '{"data":{"repository":{"issue":{"id":"I_child","repository":{"nameWithOwner":"o/r"},"parent":{"id":"I_parent","number":4,"repository":{"nameWithOwner":"o/r"}}}}}}' >"$STUB_PARENT"
+  for body in '' '{"data":{"removeSubIssue":null}}' '{"data":{"removeSubIssue":{"issue":{"number":5}}}}'; do
+    export STUB_REMOVED="$body"
+    gh_live _adapter_unlink_items 4 5 Parent
+    [ "$status" -eq 2 ] && [[ "$stderr" == *"outcome is unknown"* ]] || { echo "Parent, '$body': exited $status: $stderr"; return 1; }
+  done
+}
+
+@test "REQ-509: github — an answer that holds the issue and an error about something in it is FAILED, not 'issue not found'" {
+  gh_order_setup 990:5
+  export STUB_PARTIAL="GraphQL: Could not resolve to an Issue with the number of 990. (repository.issue.blockedBy.nodes.0)"
+  gh_refuses "with the number of 990" _adapter_get_relations 5
+  [ -z "$output" ] || { echo "$output"; return 1; }
+  gh_refuses "with the number of 990" _adapter_unlink_items 4 5 Predecessor
+  gh_refuses "with the number of 990" _adapter_link_items 5 6 Predecessor
+  gh_refuses "with the number of 990" _adapter_link_items 5 6 Parent
+  gh_refuses "with the number of 990" _adapter_get_item 5
+  # An answer that holds no issue still says that it is missing, as #404 does without a body.
+  export STUB_ISSUE='5 {"data":{"repository":{"issue":null}},"errors":[{}]}'
+  local op
+  for op in "get_relations 5" "unlink_items 4 5 Predecessor" "link_items 5 6 Predecessor" "get_item 404"; do
+    # shellcheck disable=SC2086  # an operation and its arguments
+    gh_live _adapter_$op
+    [ "$status" -eq 1 ] || { echo "$op exited $status: $stderr"; return 1; }
+  done
+  [ "$(gh_writes)" -eq 0 ]
+}
+
+@test "REQ-509: github and azuredevops — a refused id is shown without control, invisible or bidi characters" {
+  local bad=$'4\xe2\x80\xae\e[2K\xe2\x80\x8b"' shown='"4?[2K?\""'
+  gh_setup
+  gh_live _adapter_link_items "$bad" 5 Predecessor
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"got $shown; refusing"* ]] || { printf 'github: %q\n' "$stderr"; return 1; }
+  azdo_setup
+  azdo_live _adapter_link_items "$bad" 5 Predecessor
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"got $shown; refusing"* ]] || { printf 'azuredevops: %q\n' "$stderr"; return 1; }
 }
 
 @test "REQ-509: github — a first answer without an issue is FAILED, not 'issue not found'" {

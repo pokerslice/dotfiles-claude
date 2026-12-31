@@ -473,7 +473,12 @@ relation types API of this project's organisation, read 2026-12-28, lists none).
   the first, an `Error:` or `ERROR:` line for the second.
 - **`github`** appends the reference to the Story's `Satisfies` Project field,
   so `GH_FIELD_SATISFIES_ID` must be configured there. When it cannot read what
-  the field holds, the call is FAILED and the field is not written.
+  the field holds, the call is FAILED and the field is not written. It is read by
+  its name, so the same goes when the field with that id is not a text field
+  named `Satisfies`. `get_relations` has only the name to go by and does not
+  notice a rename: it then answers without the `Satisfies` relations (from
+  GitHub's schema, not verified on a live Project). Best-effort: when two runners
+  add a reference to one Story at the same time, one of the two can be lost.
 - **`mock`** stores the relation under its own name.
 
 **`Predecessor` and `Successor` (AB#1135, contract 1.2.0)** record the order in
@@ -493,7 +498,8 @@ the refusal of a circle is the platform's, see below.
 
 When the write itself fails, by a timeout or a server error for example, the call
 is FAILED too, but on `azuredevops` and `github` the link may be there all the
-same: read the relations again before retrying.
+same: read the relations again before retrying. `github` treats an answer that
+does not name the changed issue as such a failure.
 
 - **`azuredevops`** writes `System.LinkTypes.Dependency-Forward` on `from_id`
   for `Predecessor` and `System.LinkTypes.Dependency-Reverse` for `Successor`
@@ -515,8 +521,10 @@ same: read the relations again before retrying.
   written when more than 200 issues come before it, or when one of those lists,
   or that of the later issue, is not whole: malformed, shorter than its
   `totalCount`, or with a `null` for an issue. So an issue with a hidden blocker
-  cannot be given another one through this adapter, and an issue that comes after
-  it cannot be made to come before a third. Best-effort: a link that another
+  cannot be given another one through this adapter, and neither it nor an issue
+  that comes after it can be made to come before another one. For a link that is
+  already there nothing is followed: the call is PERFORMED when the lists of both
+  ends are whole, and FAILED when either is not. Best-effort: a link that another
   runner adds between the reads and the write is not seen. Checked against stubs,
   never on a live repository. Not verified: how GitHub answers a blocker that the
   token may not see. One that it left out of the list and of the count would go
@@ -562,9 +570,11 @@ would otherwise reject the duplicate relation.
   spelling.
 - **`github`** is not idempotent: a repeated Related adds another cross-reference
   comment. A repeated Satisfies, though, is already deduplicated, and a repeated
-  Predecessor or Successor writes nothing.
+  Predecessor or Successor writes nothing (it can be FAILED, see above).
   Both ids must be plain integers for every link type; anything else is FAILED
-  before any request.
+  before any request. A `to_id` that does not exist is not noticed for `Satisfies`
+  and `Related`, and a `Related` from an issue that does not exist is FAILED, not
+  DECLINED.
 
 ### query_ready
 
@@ -728,13 +738,16 @@ link, after `link_items 4 5 Predecessor` (4 lands first):
 | `mock` | `{"type":"Predecessor","id":5}` | `{"type":"Successor","id":4}` | what the item **asked about** is: `Successor` names an item that lands first |
 
 On `github` the parent, the sub-issues and the order links are the issue's own;
-only `Satisfies` needs the issue to be in the configured Project. An order link
-to an issue in another repository, or one that GitHub answers as `null`, has
+only `Satisfies` needs the issue to be in the configured Project. A parent or
+sub-issue in another repository is left out, only the first 50 sub-issues are
+read, and a `Related` cross-reference, being a comment, is not answered. An order
+link to an issue in another repository, or one that GitHub answers as `null`, has
 `"number": null`, and so has one extra entry when a list holds fewer issues than
 its `totalCount`. Such an entry means "there is an order link here that cannot be
 resolved", never "none". An answer without the issue or without its order lists
-is FAILED. That GitHub answers `null` for an issue the token may not see is not
-verified on a live repository.
+is FAILED, and so is one that holds the issue but comes with an error. That
+GitHub answers `null` for an issue the token may not see is not verified on a
+live repository.
 
 ### list_items
 
@@ -913,17 +926,18 @@ the second. A caller that cannot read stderr treats every non-zero exit as
   canonical type name and the runner. With no credential it announces a
   `DRY-RUN`.
 - **GitHub** — `Parent` removes the native sub-issue relation (`removeSubIssue`)
-  when `to_id`'s parent is `from_id` in the configured repository.
-  `Predecessor` and `Successor` remove the issue dependency (`removeBlockedBy`)
-  when the later issue is blocked by the earlier one there. "There" is the
-  repository GitHub says the issue is in, so a rename does not hide a link.
+  when `from_id` is the parent of `to_id`. `Predecessor` and `Successor` remove
+  the issue dependency (`removeBlockedBy`) when the later issue is blocked by the
+  earlier one. The parent, or the earlier issue, is looked for in the repository
+  that GitHub says the other issue is in, so a rename does not hide a link.
   `Related`
   is UNSUPPORTED: `link_items` records it as a cross-reference comment, and a
   comment is not a link that can be removed. The caller decides whether to
   proceed without it. An answer that succeeds but carries no issue object is
-  FAILED, never "no link". So is an order link that is not in a list which is
-  not whole (`link_items`); one that is in it is removed. After a failed write,
-  read the relations again: its outcome is unknown.
+  FAILED, never "no link". When the later issue's list is not whole (what that
+  means is under `link_items`), an order link that is not in it is FAILED too,
+  and one that is in it is removed. After a failed write, or one that GitHub's
+  answer does not confirm, read the relations again: its outcome is unknown.
 - **mock** — removes the relation under the board lock. Related is symmetric,
   `Parent(a,b)` is the same link as `Child(b,a)`, and `Predecessor(a,b)` as
   `Successor(b,a)`, as in `link_items`.
