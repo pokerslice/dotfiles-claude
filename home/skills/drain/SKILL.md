@@ -352,7 +352,8 @@ gate.
    before step 1), and what an acknowledged skill change owes (step 1): each
    live item's § 2d/2e re-runs and each re-stamp left for a live writer.
    Add the session's own id too (`CLAUDE_CODE_SESSION_ID`); a resume adds its
-   own after it, oldest first, for `/retro` § Cost. Session ids stay local.
+   own after it, oldest first, for `/retro` § Cost, and one that finds no ids
+   notes that the list may lack some. Session ids stay local.
    **A resume never re-mints, and never takes the id from the board.**
    `BATCH_ID` is restored from LOCAL state — the resume note first, else the
    batch plan written at this step — and passes `--check-batch-id` before any

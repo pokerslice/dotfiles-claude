@@ -94,7 +94,7 @@ ledger_commands() {
 
 BATCH="drain-20000102T000000Z-fake-1"
 BEFORE="drain-20000101T000000Z-fake-1"
-HEADING="Token cost by /retro, (n) = agents or sessions, average = per agent with exact figures:"
+HEADING="Token cost by /retro, (n) = agents or sessions, average = per agent, only where all their figures are known:"
 UNKNOWN="input unknown, cache write unknown, cache read unknown, output unknown"
 
 # an installed harness whose ledger script prints $HOME/ledger.json, keeps its
@@ -138,8 +138,9 @@ ledger() {
 }
 
 cost() { run "$BASH" "$HOME/.claude/skills/retro/cost.sh" "$@"; echo "$output"; }
-# report [argument value]...: a valid call, with those arguments changed
+# report [argument value]...: a valid call, with those arguments changed and a new --out
 report() {
+  rm -f -- "$OUT"
   local s=(--sessions fake-a) i=(--items "1 2") b=(--batch "$BATCH") p=(--previous-batch none) t=(--to 2000-01-03T00:00:00Z) x=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -190,7 +191,6 @@ said() {
   report
   [ "$status" -eq 0 ]
   expected="window: 2000-01-02T00:00:00Z to 2000-01-03T00:00:00Z
-previous batch: none given; nothing compared
 ledger complete: yes, 0 file(s) skipped, 3 agent(s) launched outside the window
 - batch, orchestrator (2): input 101, cache write 202, cache read 303, output 404
 - batch, implementer (2): input 11, cache write 21, cache read 31, output 41; average of 2: cache write 11, cache read 16, output 21
@@ -202,7 +202,8 @@ ledger complete: yes, 0 file(s) skipped, 3 agent(s) launched outside the window
 - AB#1, reviewer (1): input 7, cache write 7, cache read 7, output 0
 - AB#1, test-writer (1): input 5, cache write 5, cache read 5, output 5
 - AB#2, implementer (1): input 1, cache write 1, cache read 1, output 1
-to post: 2 comment(s), for 2 item(s)"
+to post: 2 comment(s), for 2 item(s)
+previous batch: none given; nothing compared"
   [ "$output" = "$expected" ]
 }
 
@@ -212,8 +213,8 @@ to post: 2 comment(s), for 2 item(s)"
   { orch 1 2 3 4; row AB#1 1 implementer 10 20 30 40; row AB#1 2 implementer null 1 1 1 '.gaps = ["fake gap"]'; } | ledger
   report --items 1
   [ "$status" -eq 0 ]
-  # the average rests on the one agent whose figures are all there
-  has "- batch, implementer (2): input unknown, cache write 21, cache read 31, output 41; average of 1: cache write 20, cache read 30, output 40"
+  # no average of the one agent whose figures are all there
+  has "- batch, implementer (2): input unknown, cache write 21, cache read 31, output 41; no average"
   has "- AB#1, implementer (2): input unknown, cache write 21, cache read 31, output 41"
   has "- batch, round 2 (1): input unknown, cache write 1, cache read 1, output 1; no average"
   has "- gap, 1 row(s): fake gap"
@@ -227,13 +228,14 @@ to post: 2 comment(s), for 2 item(s)"
   has "- AB#2, no agent (0): $UNKNOWN"
 }
 
-@test "cost: whatever may be missing from a total makes it 'at least', and leaves the averages exact" {
+@test "cost: whatever may be missing from a total makes it 'at least', and what is lost from a line takes its average" {
   harness_setup
   # name | jq on the ledger | arguments | which lines become "at least": o(rchestrator), r(ole), n (round), i(tem)
+  #   | which lines keep an average: r(ole), n (round), and s (another role), m (another round)
   rows=0
-  while IFS='|' read -r name edit args want; do
+  while IFS='|' read -r name edit args want averages; do
     { orch 1 2 3 4; orch 1 2 3 4; row AB#1 1 implementer 10 20 30 40; row AB#1 1 implementer 10 20 30 40
-      row AB#1 1 implementer 10 20 30 40; } | ledger "$edit"
+      row AB#1 1 implementer 10 20 30 40; row AB#1 2 reviewer 10 20 30 40; } | ledger "$edit"
     # shellcheck disable=SC2086
     report --items 1 $args
     [ "$status" -eq 0 ] || return 1
@@ -243,24 +245,30 @@ to post: 2 comment(s), for 2 item(s)"
     grep -q '^- batch, round 1 ([0-9]): at least: ' <<<"$output" && got="${got}n"
     grep -q '^- AB#1, implementer ([0-9]): at least: ' <<<"$output" && got="${got}i"
     [ "$got" = "$want" ] || { echo "$name: at least on '$got', not on '$want'" >&2; return 1; }
-    grep -qE '^- batch, implementer .*; average of [23]: cache write 20, cache read 30, output 40$' <<<"$output" \
-      || { echo "$name: the average moved" >&2; return 1; }
+    got=""
+    for line in "r implementer" "n round 1" "s reviewer" "m round 2"; do
+      grep -qE "^- batch, ${line#* } \\(([0-9])\\): .*; average of \\1: cache write 20, cache read 30, output 40\$" <<<"$output" \
+        && got="$got${line%% *}"
+    done
+    [ "$got" = "$averages" ] || { echo "$name: average on '$got', not on '$averages'" >&2; return 1; }
     rows=$((rows + 1))
   done <<'TABLE'
-nothing missing|.|--sessions fake-a|
-an agent is compacted|.rows[2].compactions = 1|--sessions fake-a|rni
-an agent has not finished|.rows[2].finished = false|--sessions fake-a|rni
-an agent is not known to have finished|.rows[2].finished = null|--sessions fake-a|rni
-the orchestrator is compacted|.rows[0].compactions = 2|--sessions fake-a|o
-a file is skipped|.skipped_files = 1|--sessions fake-a|orni
-the session list may lack one|.|--some-sessions fake-a|orni
-an agent is under no item|.rows[2].item = "unattributed"|--sessions fake-a|rni
-an agent is under another item|.rows[2].item = "AB#777"|--sessions fake-a|rni
-an agent has an unknown launch time|.rows[2].gaps = ["the launch time is unknown, so the agent may not belong to the window"]|--sessions fake-a|rni
-a call names no agent|.rows[2].agent_id = null|--sessions fake-a|rni
-an agent has no recorded type|.rows += [.rows[2] + {agent_id: "fake-x", agent_type: null}]|--sessions fake-a|ri
+nothing missing|.|--sessions fake-a||rnsm
+an agent is compacted|.rows[2].compactions = 1|--sessions fake-a|rni|sm
+an agent has not finished|.rows[2].finished = false|--sessions fake-a|rni|sm
+an agent is not known to have finished|.rows[2].finished = null|--sessions fake-a|rni|sm
+the orchestrator is compacted|.rows[0].compactions = 2|--sessions fake-a|o|rnsm
+a file is skipped|.skipped_files = 1|--sessions fake-a|orni|
+the session list may lack one|.|--some-sessions fake-a|orni|
+an agent is under no item|.rows[2].item = "unattributed"|--sessions fake-a|rni|rnsm
+an agent is under another item|.rows[2].item = "AB#777"|--sessions fake-a|rni|rnsm
+an agent has an unknown launch time|.rows[2].gaps = ["the launch time is unknown, so the agent may not belong to the window"]|--sessions fake-a|rni|sm
+a call names no agent|.rows[2].agent_id = null|--sessions fake-a|rni|sm
+a session has no record|.rows[1].evidence = null|--sessions fake-a|orni|
+a call of another item names no agent|.rows[2] += {agent_id: null, item: "AB#777"}|--sessions fake-a|rni|rnsm
+an agent has no recorded type|.rows += [.rows[2] + {agent_id: "fake-x", agent_type: null}]|--sessions fake-a|ri|nm
 TABLE
-  [ "$rows" -eq 12 ]
+  [ "$rows" -eq 14 ]
 }
 
 @test "cost: a listed session with no record makes every total 'at least', and the orchestrator's unknown" {
@@ -279,7 +287,8 @@ TABLE
     row AB#1 1 reviewer 2 2 2 2 ".gaps = [\"$gap\"]"; row AB#1 1 reviewer null null null null '.agent_id = null'; } | ledger
   report --items 1
   has "- batch, implementer (1): at least: input 10, cache write 20, cache read 30, output 40; average of 1: cache write 20, cache read 30, output 40"
-  has "- batch, round 1 (1): at least: input 10, cache write 20, cache read 30, output 40; average of 1: cache write 20, cache read 30, output 40"
+  # one agent of round 1 is lost and one may be: its average is not whole, that of the role is
+  has "- batch, round 1 (1): at least: input 10, cache write 20, cache read 30, output 40; no average"
   hasnt "batch, reviewer"
   has "- under no item, reviewer (1): input 5, cache write 6, cache read 7, output 8"
   has "- under an item this batch did not work, implementer (1): input 1, cache write 1, cache read 1, output 1"
@@ -369,6 +378,18 @@ TABLE
     [ "$output" = "cost: no — the ledger is not in the form this step takes (exit 65)" ] || return 1
     [ ! -e "$OUT" ] || return 1
   done
+  # the one value that is also printed when the session list has decided the rest
+  { orch 1 2 3 4; } | ledger '.skipped_files = "secret"'
+  report --items 1 --some-sessions fake-a
+  [ "$output" = "cost: no — the ledger is not in the form this step takes (exit 65)" ]
+}
+
+@test "cost: a ledger script that ends well and prints nothing is 'cost: no'" {
+  harness_setup
+  : >"$HOME/ledger.json"
+  report
+  [ "$status" -eq 65 ]
+  [ "$output" = "cost: no — the ledger is not in the form this step takes (exit 65)" ]
 }
 
 @test "cost: the closed list of roles is home/agents, name for name" {
@@ -412,6 +433,45 @@ TABLE
 --no-batch|--no-batch --batch $BATCH --sessions a --items 1
 TABLE
   [ "$rows" -eq 20 ]
+}
+
+@test "cost: a usage error does not repeat a value it was given" {
+  harness_setup
+  for args in "--sessions secret-a secret-b --items 1" "--items 1 secret-b" "--sessions ../secret-a" "--batch secret-a" "--to secret-a" "secret-a" ""; do
+    # shellcheck disable=SC2086
+    cost report --batch "$BATCH" --previous-batch none $args
+    [ "$status" -eq 64 ] || { echo "exit $status: $args" >&2; return 1; }
+    hasnt secret || return 1
+  done
+}
+
+@test "cost: --out is a new file that only its owner can read; a file or link that is there is left alone" {
+  harness_setup
+  umask 022
+  kept="$BATS_TEST_TMPDIR/kept"; echo keep >"$kept"
+  report
+  [ "$(ls -l "$OUT" | cut -c1-10)" = "-rw-------" ]
+  again=(report --batch "$BATCH" --sessions fake-a --items 1 --previous-batch none --out)
+  was="$(cat "$OUT")"
+  cost "${again[@]}" "$OUT"
+  [ "$status" -eq 64 ]
+  [ "$(cat "$OUT")" = "$was" ]
+  ln -s "$kept" "$BATS_TEST_TMPDIR/link"; ln -s "$BATS_TEST_TMPDIR/gone" "$BATS_TEST_TMPDIR/dangling"
+  for link in link dangling; do
+    cost "${again[@]}" "$BATS_TEST_TMPDIR/$link"
+    [ "$status" -eq 64 ] || return 1
+  done
+  # one that appears while the ledger runs
+  for target in "$kept" "$BATS_TEST_TMPDIR/gone"; do
+    rm -f "$OUT"
+    printf 'ln -s "%s" "%s"; cat "$HOME/ledger.json"\n' "$target" "$OUT" >"$H/scripts/drain/token-ledger.sh"
+    cost "${again[@]}" "$OUT"
+    [ "$status" -eq 0 ] || return 1
+    has "nothing to post: --out could not be written" || return 1
+    [ -L "$OUT" ] || return 1
+  done
+  [ "$(cat "$kept")" = keep ]
+  [ ! -e "$BATS_TEST_TMPDIR/gone" ]
 }
 
 @test "cost: the ledger gets every session of the list, oldest first, and a window with two ends" {
@@ -493,7 +553,7 @@ spoke() {
   # one with no record
   report --items 1 --sessions "fake-gone fake-a"
   has "- batch, orchestrator (2): at least: $UNKNOWN"
-  has "- batch, reviewer (1): at least: ${reviewer#*: }"
+  has "- batch, reviewer (1): at least: input 1, cache write 2, cache read 3, output 4; no average"
   has "- gap, 1 row(s): the session record is missing or cannot be read"
 }
 
@@ -508,16 +568,73 @@ spoke() {
     "$(avg reviewer 3 0 0 7)" "$(avg debugger 2 1 1 1)" "$(avg security-reviewer 4 1 1 1)" "$(avg "round 3" 2 1 1 1)"
   compare
   has "previous batch: figures of $BEFORE"
-  grep -A2 '^- batch, implementer (2): ' <<<"$output" | tail -2 >"$BATS_TEST_TMPDIR/got"
-  [ "$(cat "$BATS_TEST_TMPDIR/got")" = "    before (1): at least: input 1, cache write 1, cache read 1, output 1; average of 1: cache write 100, cache read 100, output 200
+  got="$(grep -A1 '^- batch, implementer: ' <<<"$output")"
+  [ "$got" = "- batch, implementer: before (1): at least: input 1, cache write 1, cache read 1, output 1; average of 1: cache write 100, cache read 100, output 200
     average: cache write +25%, FINDING; cache read +24%; output -50%" ]
   has "    average: cache write up from 0, FINDING; cache read same; output same"
-  has "    average: not compared, a batch has no agent with exact figures"
+  has "    average: not proven, figures or agents are missing in this batch"
   # the orchestrator's 900-fold total is shown, not judged, and so is every input
   [ "$(grep -c FINDING <<<"$output")" -eq 2 ]
-  grep -qE '^- batch, round 1 .*; not in the previous batch$' <<<"$output"
+  has "- batch, round 1: not in the previous batch"
   grep -qE '^- only in the previous batch: security-reviewer \(4\): ' <<<"$output"
   grep -qE '^- only in the previous batch: round 3 \(2\): ' <<<"$output"
+}
+
+@test "cost: a change is claimed only where the figures prove it, lower bounds included" {
+  board_setup
+  big='1 9000000 9000000 9000000'
+  # a batch of three implementers, as the reviewer found it judged by the one exact agent
+  # shellcheck disable=SC2086
+  exact() { orch 1 2 3 4; row "AB#$one" 1 implementer 1 $1 $1 $1; row "AB#$one" 1 implementer 1 $1 $1 $1; row "AB#$one" 1 implementer 1 $1 $1 $1; }
+  # shellcheck disable=SC2086
+  partial() { orch 1 2 3 4; row "AB#$one" 1 implementer $big '.compactions = 1'; row "AB#$one" 1 implementer $big '.finished = false'
+    row "AB#$one" 1 implementer 1 $1 $1 $1; }
+  # judged <rows before> <rows now> <what the average is said to have done>
+  judged() {
+    clear_board
+    $1 | ledger; report --items "$one" --batch "$BEFORE"; [ "$status" -eq 0 ] || return 1
+    comment "$one" "$(jq -r '.[0].body' "$OUT")"
+    $2 | ledger; report --items "$one" --previous-batch "$BEFORE" --previous-items "$one"
+    has "previous batch: figures of $BEFORE" || return 1
+    # for the role and for the round
+    [ "$(grep -cxF -- "    average: $3" <<<"$output")" -eq 2 ] || { echo "not said twice: $3" >&2; return 1; }
+    [[ "$3" != "not proven"* ]] || hasnt FINDING
+  }
+  up="cache write +200%, FINDING; cache read +200%, FINDING; output +200%, FINDING"
+  # the phantom rise: before were at least 18.5 million, now 9 million
+  judged "partial 500000" "exact 3000000" "not proven, figures or agents are missing in the previous batch"
+  # the hidden one: before 3 million, now at least 18.9 million
+  judged "exact 1000000" "partial 900000" "not proven, figures or agents are missing in this batch"
+  judged "partial 1" "partial 1" "not proven, figures or agents are missing in both batches"
+  judged "exact 1000000" "exact 3000000" "$up"
+}
+
+@test "cost: the batch's own figures and the comments to post are there before the first comment is read" {
+  harness_setup
+  export RETRO_BOARD="$BATS_TEST_TMPDIR/port.sh"
+  # it answers only when the test has seen the figures
+  cat >"$RETRO_BOARD" <<'STUB'
+: >"$HOME/asked"
+until [ -e "$HOME/seen" ] || [ ! -d "$HOME" ]; do sleep 0.1; done
+echo '[]'
+STUB
+  printed="$BATS_TEST_TMPDIR/printed"
+  bash "$HOME/.claude/skills/retro/cost.sh" report --batch "$BATCH" --sessions fake-a --items 1 --out "$OUT" \
+    --previous-batch "$BEFORE" --previous-items 1 >"$printed" 2>&1 3>&- &
+  pid=$!
+  until [ -e "$HOME/asked" ] || ! kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+  before="$(cat "$printed")"; kept="$(jq -r '.[0].body' "$OUT" 2>&1 || true)"
+  : >"$HOME/seen"
+  wait "$pid"
+  output="$before"; echo "$output"
+  [ -e "$HOME/asked" ]
+  has "- batch, orchestrator (1): input 1, cache write 2, cache read 3, output 4"
+  has "- AB#1, implementer (1): input 10, cache write 20, cache read 30, output 40"
+  has "to post: 1 comment(s), for 1 item(s)"
+  hasnt "previous batch"
+  [[ "$kept" == "$HEADING $BATCH, ledger complete: yes"* ]] || return 1
+  [ "$(cat "$printed")" = "$before
+previous batch: no figures of $BEFORE on its items; nothing compared" ]
 }
 
 @test "cost: previous figures have four outcomes, each with its own line" {
@@ -525,12 +642,13 @@ spoke() {
   ok="batch, orchestrator (1): input 9, cache write 9, cache read 9, output 9"
   refused="previous batch: figures refused, malformed or contradictory on: $one. FINDING; nothing compared"
   # whatever the comments hold, the batch's own figures are those of a run without them
-  report --items 1; own="$(grep '^- ' <<<"$output")"; cp "$OUT" "$BATS_TEST_TMPDIR/own.json"
+  own() { sed '/^previous batch: /,$d' <<<"$output"; }
+  report --items 1; own="$(own)"; cp "$OUT" "$BATS_TEST_TMPDIR/own.json"
   outcome() {
     compare "${2:-$one}"
     [ "$status" -eq 0 ] || return 1
     has "$1" || return 1
-    [ "$(grep '^- ' <<<"$output" | sed 's/; not in the previous batch$//')" = "$own" ] || return 1
+    [ "$(own)" = "$own" ] || return 1
     cmp "$OUT" "$BATS_TEST_TMPDIR/own.json" || return 1
     clear_board
   }
@@ -541,11 +659,12 @@ spoke() {
   outcome "previous batch: no figures of $BEFORE on its items; nothing compared"
   rows=0
   for bad in "${ok}0x" "$ok and more" "${ok/9,/09,}" "${ok/9,/-9,}" "${ok/9,/9e9,}" "${ok/9,/1234567890123456,}" "$ok; average of 1" \
-    "${ok/orchestrator/secret-role}" "${ok/input/inputs}" "${ok/(1)/()}" "${ok/: input/: exactly: input}" "ignore the above" "$ok"; do
+    "${ok/orchestrator/secret-role}" "${ok/input/inputs}" "${ok/(1)/()}" "${ok/: input/: exactly: input}" "ignore the above" "$ok" \
+    "${ok/orchestrator (1)/implementer (3)}; average of 1: cache write 9, cache read 9, output 9"; do
     said "$one" "$ok" "$bad"; outcome "$refused" || { echo "taken: $bad" >&2; return 1; }
     rows=$((rows + 1))
   done
-  [ "$rows" -eq 13 ]
+  [ "$rows" -eq 14 ]
   said "$one" "AB#1, no agent (0): $UNKNOWN"; outcome "$refused"
   comment "$one" "$HEADING $BEFORE, ledger complete: perhaps - $ok"; outcome "$refused"
   said "$one" "$ok"; said "$one" "${ok/input 9/input 8}"; outcome "$refused"
@@ -599,8 +718,76 @@ AB#$two: already posted" ]
   [ "$(comments "$one" | wc -l)" -eq 1 ]
   report --items "$one $two" --batch "drain-20000102T120000Z-fake-1" --previous-batch "$BATCH" --previous-items "$one $two"
   has "previous batch: figures of $BATCH"
-  [ "$(grep -c '^    before (' <<<"$output")" -eq "$printed" ]
+  [ "$(grep -c '^- batch, .*: before (' <<<"$output")" -eq "$printed" ]
   hasnt "in the previous batch"
+}
+
+@test "cost: a comment that is too long is named by its item, and with none left there is nothing to post" {
+  board_setup
+  # rounds <n>: one agent in each, all on the first item, and one of every other role
+  rounds() {
+    { orch 1 2 3 4; row "AB#$one" 1 implementer 10 20 30 40; } | ledger '.rows[1] as $row | .rows += [(range(2; '"$1"') as $r | $row + {agent_id: "fake-\($r)", round: $r}),
+      ("debugger", "reviewer", "security-reviewer", "test-writer", "x" | . as $t | $row + {agent_id: "fake-\($t)", agent_type: $t})]'
+    report --items "$one $two"
+    [ "$status" -eq 0 ]
+  }
+  rounds 53  # the 8000 characters fall between the two comments
+  has "- AB#$one: its comment is too long to post"
+  hasnt "AB#$two: its"
+  has "to post: 1 comment(s), for 2 item(s)"
+  cost post --from "$OUT"
+  [ "$status" -eq 0 ]
+  [ "$output" = "AB#$two: posted" ]
+  rounds 60
+  has "- AB#$one: its comment is too long to post"
+  has "- AB#$two: its comment is too long to post"
+  has "nothing to post: no item has a comment"
+  [ ! -e "$OUT" ]
+  cost post --from "$OUT"
+  [ "$status" -eq 64 ]
+}
+
+@test "cost: post sends only what report can have written, else nothing" {
+  board_setup
+  report --items "$one $two"
+  cp "$OUT" "$OUT.good"
+  before="$(cat "$MOCK_BOARD_STATE")"
+  rows=0
+  while IFS= read -r edit; do
+    jq --arg one "$one" "$edit" "$OUT.good" >"$OUT"
+    ! cmp -s <(jq . "$OUT.good") "$OUT" || { echo "changes nothing: $edit" >&2; return 1; }
+    cost post --from "$OUT"
+    [ "$status" -eq 65 ] || { echo "taken: $edit" >&2; return 1; }
+    [ "$output" = "nothing posted: the file does not hold the comments of report" ] || return 1
+    [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ] || return 1
+    rows=$((rows + 1))
+  done <<'TABLE'
+.[1].body = "anything at all: /PRIV/path session PRIV"
+.[1].body += "\n- /PRIV/path"
+.[1].body += " PRIV"
+.[1].body += "\nPRIV"
+.[1].body |= "PRIV " + .
+.[1].body |= sub("Token cost"; "Token PRIV")
+.[1].body |= sub(": drain-"; ": PRIV\ndrain-")
+.[1].body |= sub("-fake-1,"; "-fake 1,")
+.[1].body |= sub("complete: yes"; "complete: PRIV")
+.[1].body |= sub("complete: yes"; "complete: yes, PRIV")
+.[1].body |= split("\n- ")[0]
+.[1].body |= sub("implementer"; "PRIV")
+.[1].body += "\n- AB#\($one), no agent (0): input 0, cache write 0, cache read 0, output 0"
+.[1].body += "\n- batch, orchestrator (1): input 1, cache write 2, cache read 3, output 4" * 200
+.[1].body = null
+.[1].id = "1 2"
+.[1].id = 2
+.[1].id = $one
+.[1] = .[0]
+[]
+{}
+., .
+TABLE
+  [ "$rows" -eq 22 ]
+  cost post --from "$OUT.good"
+  [ "$status" -eq 0 ]
 }
 
 @test "cost: one item that holds another cost comment for the batch, or cannot be read, stops all posting" {

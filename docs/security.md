@@ -842,12 +842,17 @@ runtime is not its declared release. None carries a runner-id field. A `permissi
   fixed words. The script takes a figure only if it is a number and any other
   agent type as "other", so no text, path, session id or model name of a
   transcript is in it. It is an ordinary comment: anyone who can comment can
-  forge one, and whoever can delete comments can delete one. That can change or
-  suppress the **comparison** the next batch makes, never a batch's own figures
-  or its time window, which no comment supplies. Malformed or contradictory
-  figures are refused and reported as a finding. A foreign cost comment for the
-  same batch on any of its items **stops the posting** for all of them, and
-  `/retro` says so.
+  forge one, and whoever can delete comments can delete one. That can change,
+  stall or suppress the **comparison** the next batch makes, never a batch's own
+  figures or its time window: no comment supplies them, and `cost.sh report`
+  prints them before it reads any comment. Malformed or contradictory figures
+  are refused and reported as a finding. Posting has to read the items it posts
+  on, so a comment can stall it, and a foreign cost comment for the same batch on
+  any of its items **stops the posting** for all of them, and `/retro` says so.
+  Between `report` and `post` the comments wait in a new file that only the
+  operator's account can read; `post` publishes nothing from it that is not in
+  the form `report` writes. That form is no proof of origin: the same account can
+  write such a file.
 - **Drain comment holds.** Before the § 1 batch approval, and again before each
   claim, the drain reads every candidate Story's comments through the port and
   leaves out any Story a comment puts on hold — a human decision not to drain

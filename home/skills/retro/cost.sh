@@ -18,23 +18,32 @@
 #                       the items it worked: its figures are read from their comments
 #     --to              the end of the window, YYYY-MM-DDTHH:MM:SSZ in UTC. Default
 #                       now; an earlier time only when the batch ended before now
-#     --out             where the comments to post are kept, for `post`
+#     --out             a new file, for the comments that `post` takes. Readable by
+#                       you only; nothing is overwritten and no link is followed
 #   cost.sh post --from FILE
 #
 # IN: the session records of Claude Code, through the ledger; the comments on
 # --previous-items (for `post`: on the items posted on), through the board port.
 # OUT: `report` prints lines, `post` one line per item. No file but --out is
 # written: the ledger holds private text and is only ever held in memory.
-# LEAVES THE MACHINE: the comments, by `post` alone. They hold figures, counts,
-# rounds, item numbers, the batch id, the ledger's `complete`, the names of the
-# harness's own agents, and fixed words. No other text of a record gets further
-# than the ledger, and session ids stay local.
+# LEAVES THE MACHINE: the comments, by `post` alone, which sends nothing in another
+# form than `report` writes. They hold figures, counts, rounds, item numbers, the
+# batch id, the ledger's `complete`, the names of the harness's own agents, and
+# fixed words. No other text of a record gets further than the ledger, and session
+# ids stay local.
 #
-# Comments are untrusted: anyone who can comment can forge one. A forged one can
-# change the comparison or stop `post`; the batch's own figures it cannot touch.
+# An average is printed only where it is known to be whole: every agent of the line
+# has all its figures, and no session, record or agent of the line is known to be
+# lost. Agents under no item or another item have lines of their own and do not
+# take it away. Two batches are compared only where both have the average.
+#
+# Comments are untrusted: anyone who can comment can forge one, or make the board
+# slow to read. `report` prints the batch's own figures and writes --out before it
+# reads any comment, so a comment can change, stall or stop only the comparison
+# after them. `post` has to read the items it posts on: a comment can stall or stop it.
 #
 # Exit codes:
-#   0   report: printed. post: every comment is on its item, and FILE is removed
+#   0   report: printed. post: every comment in FILE is on its item, FILE is removed
 #   1   post: at least one is not, each named with its reason; FILE is kept
 #   64  usage: an argument is missing or malformed, named on stderr
 #   65  report: no figures, stdout is the one line `cost: no — <why> (exit <n>)`.
@@ -59,7 +68,8 @@ board="${RETRO_BOARD:-$HOME/.claude/boards/port.sh}"
 comment_jq='
   # the harness agents, home/agents/*.md; any other type is "other", its name is free text
   def roles: ["debugger", "implementer", "reviewer", "security-reviewer", "test-writer"];
-  def heading: "Token cost by /retro, (n) = agents or sessions, average = per agent with exact figures: ";
+  def heading: "Token cost by /retro, (n) = agents or sessions, average = per agent, only where all their figures are known: ";
+  def limit: 8000;  # characters of a comment
 
   # a comment without its tags and with single spaces. split and add, never gsub:
   # that is quadratic in jq 1.6 (drain references/untrusted-block.jq)
@@ -68,18 +78,18 @@ comment_jq='
         | if $n < length then " " + .[$n + 1:] else "<" + . end) | add // "")
     | [split("\n")[] | split(" ")[] | select(. != "")] | map(" " + .) | add // "" | .[1:];
   # an answer of get_comments (slurped) -> the cost comments in it. Length and
-  # heading come first: anyone can post any amount of text. `report` keeps no
-  # comment above 8000 characters, and a board may add tags
+  # heading come first: anyone can post any amount of text. A board may add tags
   def cost_comments:
     if length != 1 or (.[0] | type) != "array" then error("no answer") else .[0] end
-    | map(.text? | strings | select(length <= 10000 and contains("Token cost by /retro"))
+    | map(.text? | strings | select(length <= limit + 2000 and contains("Token cost by /retro"))
           | plain | select(startswith(heading)) | .[(heading | length):]);
 
-  # a line of a comment -> its parts, or nothing if it has another form
+  # a line of a comment -> its parts, or nothing if it has another form. An average
+  # is of all the (n) agents of its line
   def line: "(0|[1-9][0-9]{0,14})" as $n | "(unknown|0|[1-9][0-9]{0,14})" as $f
     | capture("\\A(?<who>batch|AB#[1-9][0-9]{0,14}), (?<name>orchestrator|other|no agent|round (0|[1-9][0-9]{0,3})|"
-        + (roles | join("|")) + ") (?<says>[(]" + $n + "[)]: (at least: )?input " + $f + ", cache write " + $f
-        + ", cache read " + $f + ", output " + $f + "(?<average>(; no average|; average of " + $n
+        + (roles | join("|")) + ") (?<says>[(](?<n>" + $n + ")[)]: (at least: )?input " + $f + ", cache write " + $f
+        + ", cache read " + $f + ", output " + $f + "(?<average>(; no average|; average of \\k<n>"
         + ": cache write " + $n + ", cache read " + $n + ", output " + $n + ")?))\\z")
     | .average |= if startswith("; average") then [match("[0-9]+"; "g").string | tonumber] | .[1:] else null end;'
 
@@ -103,8 +113,9 @@ previous_jq="$comment_jq"'
 # shellcheck disable=SC2016
 report_jq="$comment_jq"'
   def among($list): . as $x | any($list[]; . == $x);
-  # every figure printed passes one of these, so no text can pass as a figure
-  def count: if type == "number" and . >= 0 and . == floor and . < 9007199254740992 then . else error("no count") end;
+  # every figure printed passes one of these, so no text can pass as a figure. The
+  # limit is that of `line`: a larger one could not be posted or read back
+  def count: if type == "number" and . >= 0 and . == floor and . < 1000000000000000 then . else error("no count") end;
   def figure: if . == null then . else count end;
 
   # rows -> one entry per agent (or session): what it cost, and whether that may lack something
@@ -118,20 +129,14 @@ report_jq="$comment_jq"'
     + (if $mixed then "perhaps with other work: " elif $low or any(.low) then "at least: " else "" end)
     + ([["input", "cache write", "cache read", "output"], sum] | transpose
        | map("\(.[0]) \(.[1] // "unknown")") | join(", "));
-  # over the agents whose own figures are exact, so it is exact whatever is missing
-  def average: map(select((.low | not) and all(.f[]; . != null)) | .f[1:])
-    | if . == [] then "; no average" else . as $all
+  # $lost: an agent of the line, or a figure of one, is known to be missing
+  def average($lost): if $lost or any(.[]; .low or any(.f[]; . == null)) then "; no average" else . as $all
       | "; average of \(length): " + ([["cache write", "cache read", "output"],
-          [range(3) as $i | $all | map(.[$i]) | add / length | round]] | transpose | map("\(.[0]) \(.[1])") | join(", ")) end;
+          [range(1; 4) as $i | $all | map(.f[$i]) | add / length | round]] | transpose | map("\(.[0]) \(.[1])") | join(", ")) end;
   def by_role: [(roles + ["other"])[] as $r | {name: $r, of: map(select(.role == $r))} | select(.of != [])];
 
-  # what the average of a role or round did. A rise of 25% or more is a finding
-  def change($before): if . == null or $before == null then "not compared, a batch has no agent with exact figures"
-    else [["cache write", "cache read", "output"], $before, .] | transpose
-      | map(.[1] as $x | .[2] as $y | .[0] + (if $y == $x then " same" elif $x == 0 then " up from 0, FINDING"
-          elif $y < $x then " -\(($x - $y) * 100 / $x | floor)%"
-          else " +\(($y - $x) * 100 / $x | floor)%" + (if $y * 4 >= $x * 5 then ", FINDING" else "" end) end))
-      | join("; ") end;
+  def whose: {round: (.round | figure), item, untyped: (.agent_type == null),
+    role: (if .agent_type | among(roles) then .agent_type else "other" end)};
 
   if (.rows | type) != "array" or .rows == [] or (.complete | type) != "boolean" then error("no ledger") else . end
   | . as $ledger
@@ -144,47 +149,63 @@ report_jq="$comment_jq"'
   # the same id, and the ledger counts a response once however many records hold it
   | ([$sessions[] | select(.gaps != ["the record holds no response in the window"])
       | {id: .session} + cost(false)] | entries) as $orchestrator
-  | ([$calls[] | select(.agent_id != null) | {id: .agent_id, round: (.round | figure), item,
-        role: (if .agent_type | among(roles) then .agent_type else "other" end), untyped: (.agent_type == null),
+  | ([$calls[] | select(.agent_id != null) | whose + {id: .agent_id,
         place: (if any(.gaps[]; test("may not belong to the window")) then "of an unknown launch time"
           elif .item | among($mine) then "ours"
           elif .item | among([null, "unattributed"]) then "under no item"
           else "under an item this batch did not work" end)}
       + cost(.finished != true)] | entries) as $agents
   | ($agents | map(select(.place == "ours"))) as $ours
-  | ($calls | map(select(.agent_id == null)) | length) as $no_agent
+  | ($calls | map(select(.agent_id == null) | whose)) as $no_agent
   # A total is "at least" when something that belongs to it may be missing: a row
   # that is compacted or unfinished (`cost`), or one of these
   # DEFERRED: AB#1173 — the READING IT section of token-ledger.sh does not list all of these conditions
   | ($some_sessions or ($ledger.skipped_files | count) > 0 or any($sessions[]; .evidence == null)) as $lost
-  | ($lost or $no_agent > 0 or ($agents | length) > ($ours | length)) as $stray
+  | ($lost or $no_agent != [] or ($agents | length) > ($ours | length)) as $stray
   | ($stray or any($ours[]; .untyped)) as $any_role
+  # agents on our items that are in no line: the average of their role and round is not whole
+  | ($no_agent + ($agents | map(select(.place == "of an unknown launch time"))) | map(select(.item | among($mine)))) as $out
 
-  | ([{name: "orchestrator", text: ($orchestrator | total($lost))}]
-     + [$ours | by_role[] | {name, text: (.of | total($any_role) + average)}]
-     + [$ours | group_by(.round)[] | {name: "round \(.[0].round)", text: (total($stray) + average)}]) as $lines
+  | (["orchestrator " + ($orchestrator | total($lost))]
+     + [$ours | by_role[] | .name as $r | "\($r) "
+         + (.of | total($any_role) + average($lost or any($ours[], $out[]; .untyped) or any($out[]; .role == $r)))]
+     + [$ours | group_by(.round)[] | .[0].round as $n | "round \($n) "
+         + total($stray) + average($lost or any($out[]; .round == $n))] | map("batch, " + .)) as $lines
   | [$mine[] | . as $i | {item: ., lines: ($ours | map(select(.item == $i))
       | if . == [] then ["\($i), no agent " + total(false)]
         else [by_role[] | "\($i), \(.name) " + (.of | total($any_role))] end)}] as $per_item
-  | ($previous | split("\n") | map(line | {key: .name, value: .}) | from_entries) as $before
   | "ledger complete: \(if .complete then "yes" else "no" end)" as $complete
-  | {comments: [$per_item[] | {id: .item[3:],
-       body: ([heading + $batch + ", " + $complete] + .lines + ($lines | map("batch, \(.name) \(.text)")) | join("\n- "))}],
-     report: ([$complete + ", \(.skipped_files) file(s) skipped, \(.outside_window | count) agent(s) launched outside the window"]
-       + [$lines[] | .name as $name | $before[$name] as $old | "- batch, \($name) \(.text)"
-           + (if $before == {} then "" elif $old == null then "; not in the previous batch"
-              else "\n    before \($old.says)" + (if $name == "orchestrator" then "" else
-                "\n    average: " + ("batch, \($name) \(.text)" | line.average | change($old.average)) end) end)]
-       + [$before | to_entries[] | select(.key | among($lines | map(.name)) | not)
-           | "- only in the previous batch: \(.key) \(.value.says)"]
-       + [$per_item[].lines[] | "- " + .]
+  | [$per_item[] | {id: .item[3:], body: ([heading + $batch + ", " + $complete] + .lines + $lines | join("\n- "))}] as $comments
+  | {$lines, comments: ($comments | map(select(.body | length <= limit))),
+     report: ([$complete + ", \(.skipped_files | count) file(s) skipped, \(.outside_window | count) agent(s) launched outside the window"]
+       + ($lines + [$per_item[].lines[]] | map("- " + .))
        + [$ids[] | select(among($numbers) | not) | "- \(.): not known per item, the ledger reads an item only from"
            + " AB# and a plain number; its agents are under no item"]
        + [$agents | map(select(.place != "ours")) | group_by(.place)[] | .[0].place as $p | by_role[]
            | "- \($p), \(.name) " + (.of | total($lost))]
-       + (if $no_agent > 0 then ["- calls that name no agent: \($no_agent), in no total"] else [] end)
+       + (if $no_agent != [] then ["- calls that name no agent: \($no_agent | length), in no total"] else [] end)
        + ([.rows[].gaps[] | if type == "string" then . else error("gap") end] | group_by(.)
-           | map("- gap, \(length) row(s): \(.[0])")) | join("\n"))}'
+           | map("- gap, \(length) row(s): \(.[0])"))
+       + [$comments[] | select(.body | length > limit) | "- AB#\(.id): its comment is too long to post"] | join("\n"))}'
+
+# {lines} of the batch and the lines of $previous -> the comparison
+# shellcheck disable=SC2016
+compare_jq="$comment_jq"'
+  # what the average of a role or round did. A rise of 25% or more is a finding
+  def change($before): if . == null or $before == null then "not proven, figures or agents are missing in "
+      + (if . != null then "the previous batch" elif $before != null then "this batch" else "both batches" end)
+    else [["cache write", "cache read", "output"], $before, .] | transpose
+      | map(.[1] as $x | .[2] as $y | .[0] + (if $y == $x then " same" elif $x == 0 then " up from 0, FINDING"
+          elif $y < $x then " -\(($x - $y) * 100 / $x | floor)%"
+          else " +\(($y - $x) * 100 / $x | floor)%" + (if $y * 4 >= $x * 5 then ", FINDING" else "" end) end))
+      | join("; ") end;
+
+  def by_name: map(line | {key: .name, value: .}) | from_entries;
+  (.lines | by_name) as $now | ($previous | split("\n") | by_name) as $before
+  | ($now | to_entries[] | .key as $name | $before[$name] as $old | "- batch, \($name): "
+      + (if $old == null then "not in the previous batch" else "before \($old.says)"
+         + (if $name == "orchestrator" then "" else "\n    average: " + (.value.average | change($old.average)) end) end)),
+    ($before | to_entries[] | select($now[.key] == null) | "- only in the previous batch: \(.key) \(.value.says)")'
 
 time_re='^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$'
 batch_re='^drain-([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z-([A-Za-z0-9._-]{1,64})$'
@@ -212,19 +233,19 @@ ids() {
 report() {
   local batch="" no_batch=0 sessions="" some="" items="" prev="" prev_items="" to="" out="" from="" slug="" minted_at="" ids=""
   while [ "$#" -gt 0 ]; do
-    if [ "$1" = --no-batch ]; then no_batch=1; shift; continue; fi
-    [ "$#" -ge 2 ] && [ -n "$2" ] || usage "$1 has no value, or is no argument of report"
     case "$1" in
-      --batch) batch="$2" ;;
-      --sessions) sessions="$2" ;;
-      --some-sessions) some="$2" ;;
-      --items) items="$2" ;;
-      --previous-batch) prev="$2" ;;
-      --previous-items) prev_items="$2" ;;
-      --to) to="$2" ;;
-      --out) out="$2" ;;
-      *) usage "report takes no argument $1" ;;
+      --no-batch) no_batch=1; shift; continue ;;
+      --batch) batch="${2:-}" ;;
+      --sessions) sessions="${2:-}" ;;
+      --some-sessions) some="${2:-}" ;;
+      --items) items="${2:-}" ;;
+      --previous-batch) prev="${2:-}" ;;
+      --previous-items) prev_items="${2:-}" ;;
+      --to) to="${2:-}" ;;
+      --out) out="${2:-}" ;;
+      *) usage "report was given an argument it does not take; a list of ids goes in quotes" ;;
     esac
+    [ -n "${2:-}" ] || usage "$1 has no value"
     shift 2
   done
   local now window mixed=false some_sessions=false
@@ -258,10 +279,8 @@ report() {
   if [ -n "$some" ]; then some_sessions=true; ids --some-sessions "$some"; else ids --sessions "$sessions"; fi
   sessions="$ids"
   if [ "$items" = none ]; then items=""; else ids --items "$items"; items="$ids"; fi
-  if [ -n "$out" ]; then
-    [ ! -d "$out" ] && [ -d "$(dirname -- "$out")" ] || usage "--out is no file in an existing folder"
-    rm -f -- "$out" || usage "--out holds an older file that cannot be removed"
-  fi
+  [ -z "$out" ] || { [ ! -e "$out" ] && [ ! -L "$out" ] && [ -d "$(dirname -- "$out")" ]; } \
+    || usage "--out is no new file in an existing folder"
   { type -P jq && jq -n true; } >/dev/null 2>&1 || no "jq is required" 65
 
   # A session in two folders is read from both. One with no record is passed on too:
@@ -284,9 +303,26 @@ report() {
     *) no "the ledger did not run" "$rc" ;;
   esac
 
-  # The previous batch: every item is read, and every copy must be well-formed and
-  # the same. What is wrong with a comment is said here and stops nothing.
-  local previous="" seen="" unread="" refused="" compared
+  local result count
+  result="$(printf '%s' "$ledger" | jq -c --arg batch "$batch" --arg items "$items" \
+    --argjson mixed "$mixed" --argjson some_sessions "$some_sessions" "$report_jq" 2>/dev/null)" && [ -n "$result" ] \
+    || no "the ledger is not in the form this step takes" 65
+  echo "$window"
+  [ "$some_sessions" = false ] || echo "sessions: the list may lack one"
+  printf '%s' "$result" | jq -r .report
+  if [ -n "$out" ]; then
+    count="$(printf '%s' "$result" | jq '.comments | length')"
+    if [ -z "$batch" ]; then echo "nothing to post: no batch id"
+    elif [ "$count" -eq 0 ]; then echo "nothing to post: no item has a comment"
+    elif (umask 077; set -C; printf '%s' "$result" | jq .comments >"$out") 2>/dev/null; then
+      echo "to post: $count comment(s), for $(printf '%s\n' "$items" | wc -w | tr -d ' ') item(s)"
+    else echo "nothing to post: --out could not be written"; fi
+  fi
+
+  # The previous batch, only now: reading comments may take any time. Every item is
+  # read, and every copy must be well-formed and the same. What is wrong with a
+  # comment is said here and stops nothing.
+  local seen="" unread="" refused=""
   for id in $prev_items; do
     if ! f="$(bash "$board" get_comments "$id" 2>/dev/null)" \
       || ! f="$(printf '%s' "$f" | jq -ers --arg batch "$prev" "$previous_jq" 2>/dev/null)"; then
@@ -297,26 +333,13 @@ report() {
       seen="${seen:-$f}"
     fi
   done
-  if [ -n "$refused" ]; then compared="figures refused, malformed or contradictory on:$refused. FINDING; nothing compared"
-  elif [ -n "$unread" ]; then compared="comments could not be read on:$unread; nothing compared"
-  elif [ -n "$seen" ]; then compared="figures of $prev"; previous="$seen"
-  elif [ -n "$prev_items" ]; then compared="no figures of $prev on its items; nothing compared"
-  else compared="none given; nothing compared"; fi
-
-  local result
-  result="$(printf '%s' "$ledger" | jq -c --arg batch "$batch" --arg items "$items" --arg previous "$previous" \
-    --argjson mixed "$mixed" --argjson some_sessions "$some_sessions" "$report_jq" 2>/dev/null)" && [ -n "$result" ] \
-    || no "the ledger is not in the form this step takes" 65
-  echo "$window"
-  [ "$some_sessions" = false ] || echo "sessions: the list may lack one"
-  echo "previous batch: $compared"
-  printf '%s' "$result" | jq -r .report
-  [ -n "$out" ] || return 0
-  [ -n "$batch" ] || { echo "nothing to post: no batch id"; return 0; }
-  # shellcheck disable=SC2016
-  printf '%s' "$result" | jq -e '.comments | map(select(.body | length <= 8000))' >"$out" 2>/dev/null \
-    || { rm -f -- "$out"; echo "nothing to post: --out could not be written"; return 0; }
-  echo "to post: $(jq length "$out") comment(s), for $(printf '%s\n' "$items" | wc -w | tr -d ' ') item(s)"
+  if [ -n "$refused" ]; then echo "previous batch: figures refused, malformed or contradictory on:$refused. FINDING; nothing compared"
+  elif [ -n "$unread" ]; then echo "previous batch: comments could not be read on:$unread; nothing compared"
+  elif [ -n "$seen" ]; then
+    echo "previous batch: figures of $prev"
+    printf '%s' "$result" | jq -r --arg previous "$seen" "$compare_jq"
+  elif [ -n "$prev_items" ]; then echo "previous batch: no figures of $prev on its items; nothing compared"
+  else echo "previous batch: none given; nothing compared"; fi
 }
 
 # --- post ----------------------------------------------------------------------
@@ -335,11 +358,19 @@ held() {
 
 post() {
   [ "$#" -eq 2 ] && [ "$1" = --from ] && [ -n "$2" ] || usage "post takes one argument, --from FILE"
-  local file="$2" ids id body state dry stop=0 missing=0
+  local file="$2" comments ids id body state dry stop=0 missing=0
   [ -f "$file" ] || usage "--from names no file: run report with --out first"
-  ids="$(jq -er 'if type == "array" and all(.[]; (.id | test("\\A[1-9][0-9]*\\z")) and (.body | type == "string"))
-    then map(.id) | join(" ") else error("form") end' "$file" 2>/dev/null)" \
+  # read once, and only what `report` can have written: this text gets published
+  # shellcheck disable=SC2016
+  comments="$(jq -ces --arg batch_re "$batch_re" "$comment_jq"'
+    def written: .id as $id | ($id | test("\\A[1-9][0-9]{0,14}\\z")) and (.body | length <= limit and startswith(heading)
+      and (.[(heading | length):] | split("\n- ") | length > 1
+        and (.[0] | test("\\A" + $batch_re[1:-1] + ", ledger complete: (yes|no)\\z"))
+        and all(.[1:][]; [line | select(.who == "batch" or .who == "AB#" + $id)] != [])));
+    if length == 1 and (.[0] | length > 0 and all(.[]; written) and (map(.id) | length == (unique | length)))
+    then .[0] else error("form") end' "$file" 2>/dev/null)" \
     || { echo "nothing posted: the file does not hold the comments of report"; exit 65; }
+  ids="$(printf '%s' "$comments" | jq -r '.[].id')"
   # A dry run is any value but 0 or empty, as in scripts/feedback/bridge.sh; a 0 in
   # the environment must not lift one that board.env asks for.
   [ "${BOARD_DRY_RUN:-}" != 0 ] || unset BOARD_DRY_RUN
@@ -348,11 +379,12 @@ post() {
     || { echo "nothing posted: the board's configuration cannot be read"; exit 65; }
   case "$dry" in .|0.) ;; *) echo "nothing posted: the board is a dry run"; exit 1 ;; esac
 
+  body_of() { printf '%s' "$comments" | jq -r --arg id "$1" '.[] | select(.id == $id) | .body'; }
   # Look at every item first: figures that differ between the items of a batch would
   # make the next retro refuse them all.
   local states=()
   for id in $ids; do
-    state="$(held "$id" "$(jq -r --arg id "$id" '.[] | select(.id == $id) | .body' "$file")")"
+    state="$(held "$id" "$(body_of "$id")")"
     states+=("$state")
     case "$state" in same|none) ;; *) stop=1 ;; esac
   done
@@ -365,7 +397,7 @@ post() {
       none)
         if [ "$stop" -eq 1 ]; then echo "AB#$id: not posted, because of another item"
         else
-          body="$(jq -r --arg id "$id" '.[] | select(.id == $id) | .body' "$file")"
+          body="$(body_of "$id")"
           bash "$board" add_comment "$id" "$body" >/dev/null 2>&1
           if [ "$(held "$id" "$body")" = same ]; then echo "AB#$id: posted"; continue; fi
           echo "AB#$id: not confirmed, the board does not show it"

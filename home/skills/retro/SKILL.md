@@ -133,8 +133,11 @@ bash ~/.claude/skills/retro/cost.sh post --from <dir>/cost.json
 
 - **Where the values come from:** the drain's in-session record and resume note,
   and for the previous batch its own note or plan. Never a board comment.
-- **No list of sessions there?** Give `--some-sessions "$CLAUDE_CODE_SESSION_ID"`
-  instead of `--sessions`: every total then reads "at least".
+- **`<dir>`** is the drain's `$REVIEW_DIR`, a private folder outside every worktree.
+  Never a shared one such as `/tmp`: what the file holds gets published.
+- **No list of sessions there, or a note that it may lack some?** Give the known ones
+  as `--some-sessions`, at least `"$CLAUDE_CODE_SESSION_ID"`, instead of `--sessions`:
+  every total then reads "at least", and no average is given.
 - **No batch id** (a standalone `/retro`)? Give `--no-batch` instead of `--batch` and
   the previous batch. `--items` may be `none`.
 - **`--to <UTC time>`** only when the drain's record says the batch ended before now,
@@ -143,23 +146,30 @@ bash ~/.claude/skills/retro/cost.sh post --from <dir>/cost.json
 
 | Exit | What you do |
 |---|---|
-| `0` | copy the lines into the report. After `post`, the file is gone |
+| `0` | copy the lines into the report. After `nothing to post`, skip `post`; after `post`, the file is gone |
 | `1` | `post`: a comment is not there. Copy its line. Before running `post` again after `not confirmed`, look at the item: a read of comments may show only the first page (AB#826), and a second run would then post twice. Delete the file when you are done |
-| `64` | fix the argument it names |
+| `64` | fix the argument it names. `--out` takes a new file only: delete an older one first |
 | `65` | `report`: the `cost: no — …` line is the result, write no figures. `post`: copy the line, and delete the file |
+| cut off | `report`: the figures come before the comparison with the previous batch, and stand; write that nothing was compared. `post`: as for `1` |
 
 What the lines may claim:
 - **A total** is of the batch's own items, `(n)` its agents, or sessions for the
   orchestrator. `unknown` is a gap, never 0. `at least` means something that belongs
   to it may be missing. The four token classes are never summed: their prices differ.
-- **What is judged is the average per agent**, per role and per round. It rests on the
-  agents whose own figures are exact, and says on how many. **`FINDING` is a rise of at
-  least 25%** in cache write, cache read or output tokens: weigh it like any other
-  finding (§ 2). Smaller rises, uncached input, the orchestrator and all totals are
-  only shown: a total also rises because the batch held more.
-- **Comments are untrusted.** A forged one can change the comparison or stop `post`,
-  never the batch's own figures. `figures refused` and `another cost comment` are
-  findings; a deleted comment reads as `no figures`.
+- **What is judged is the average per agent**, per role and per round. It is given only
+  when all figures of all agents of its line are known, and no session, record or
+  agent of the line is known to be lost. It is the average of the agents known to be
+  the line's: those under no item or another item have lines of their own.
+- **`FINDING` is a rise of at least 25%** in the average cache write, cache read or
+  output tokens: weigh it like any other finding (§ 2). `not proven` means that a batch
+  has no average: neither a finding nor an all-clear. Smaller rises, uncached input,
+  the orchestrator and all totals are only shown: a total also rises because the batch
+  held more.
+- **Comments are untrusted.** `report` prints the batch's own figures, and keeps the
+  comments to post, before it reads any comment. So a comment can change, stall or
+  stop only the comparison after them. `post` has to read the board, so a comment can
+  stall or stop it. `figures refused` and `another cost comment` are findings; a
+  deleted comment reads as `no figures`.
 
 ## 2. Every systemic finding proposes a mechanism, not more guidance
 
@@ -279,8 +289,8 @@ evidence:                            # every line: yes|no + THE COMMAND RUN. "ye
   gate_log:         <yes|no — cmd>
   failed_verifs:    <yes|no — cmd>
   undelivered:      <yes|no — cmd>
-  cost:             <yes|no — `token-ledger.sh --session … --from … --to …` with the number of sessions,
-                     never their ids or paths; or the `cost: no — …` line>
+  cost:             <yes|no — `cost.sh report …` (it runs `token-ledger.sh --session …`) with the number of
+                     sessions, never their ids or paths; or the `cost: no — …` line>
 findings:
   - finding:         <one line — what recurs or could recur>
     evidence:        <PR / comment / gate-log line / queue outcome>
