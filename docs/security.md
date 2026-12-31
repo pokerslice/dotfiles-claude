@@ -267,8 +267,9 @@ in `home/hooks/`). Limits of what ships:
     (git 2.50 or later) also shows the hook updates that git then rejects, so a
     rejected update of `origin/main` in the same call is believed. Where a branch
     `Main` on the server was fetched over `origin/main` (one file on a
-    case-insensitive filesystem), the hook knows it by a note in the git
-    directory, `not-origin-main`; without the note, that value is believed too.
+    case-insensitive filesystem), the hook knows the value by a note in the git
+    directory, `not-origin-main`; without the note it is believed too. Delete
+    such a branch on the forge: `pre-push` refuses any push to it, a delete too.
     A ref file written directly runs nothing. A name that only folds to `main`
     through a non-ASCII letter is not recognised;
   - a merge through the forge's API does not touch local git at all.

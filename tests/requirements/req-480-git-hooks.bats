@@ -69,6 +69,17 @@ teardown() {
 
 local_main() { git -C "$R" rev-parse refs/heads/main; }
 server_main() { git --git-dir="$SERVER" rev-parse refs/heads/main; }
+# server_set BRANCH COMMIT. Packed before and after, so that the server holds main
+# and Main side by side on a case-insensitive filesystem too.
+server_set() {
+  git --git-dir="$SERVER" pack-refs --all
+  git --git-dir="$SERVER" update-ref "refs/heads/$1" "$2"
+  git --git-dir="$SERVER" pack-refs --all
+}
+# What the hook is told, by hand, and a value put in origin/main behind its back:
+# together what a fetch of Main does where the two are one file.
+told() { printf "$ZERO %s\n" "$@" | scripts/git-hooks/reference-transaction prepared; }
+unseen() { git -c core.hooksPath=/dev/null update-ref refs/remotes/origin/main "$1"; }
 
 # Commands that put work on local main. Run without the hooks each must move it
 # (else the row proves nothing); with the hooks none may.
@@ -167,6 +178,7 @@ MOVES=(
   git branch -q -D main
   git branch -q main origin/main
   [ "$(local_main)" = "$FEATURE" ]
+  [ ! -e .git/not-origin-main ] # only a server with a branch like Main gets the note
 }
 
 @test "REQ-480: a blocked fetch into main says what to do, and doing it works" {
@@ -461,14 +473,11 @@ $ZERO $FEATURE refs/heads/main"
 # the clone keeps both in the file of origin/main, and the last one written wins.
 @test "REQ-480: a branch Main on the server does not stand in for the server's main" {
   local i
-  # Packed, so that the server holds both names on such a filesystem too.
-  git --git-dir="$SERVER" pack-refs --all
+  git --git-dir="$SERVER" pack-refs --all # as server_set does
   git push -q --no-verify origin feature:Main # its tracking update writes origin/Main
   run git update-ref refs/heads/main "$FEATURE"
   [ "$status" -ne 0 ]
-  git --git-dir="$SERVER" pack-refs --all
-  git --git-dir="$SERVER" update-ref refs/heads/main "$SEED"
-  git --git-dir="$SERVER" pack-refs --all
+  server_set main "$SEED"
   for i in 1 2; do
     git fetch -q origin # and it does not fail
     run git update-ref refs/heads/main "$FEATURE"
@@ -480,8 +489,7 @@ $ZERO $FEATURE refs/heads/main"
   git switch -q -c theirs
   git commit -q --allow-empty -m theirs
   git push -q origin theirs
-  git --git-dir="$SERVER" update-ref refs/heads/main "$(git rev-parse theirs)"
-  git --git-dir="$SERVER" pack-refs --all
+  server_set main "$(git rev-parse theirs)"
   git switch -q main
   git fetch -q origin
   git fetch -q origin main
@@ -492,9 +500,9 @@ $ZERO $FEATURE refs/heads/main"
 # The same with the shared file written by hand, so that it binds on a
 # case-sensitive filesystem too.
 @test "REQ-480: origin/main is not believed while it holds what was written to origin/Main" {
-  local told="scripts/git-hooks/reference-transaction prepared"
-  $told <<<"$ZERO $FEATURE refs/remotes/origin/Main"
-  echo "$FEATURE" >.git/refs/remotes/origin/main
+  local ref
+  told "$FEATURE refs/remotes/origin/Main"
+  unseen "$FEATURE"
   run git update-ref refs/heads/main "$FEATURE"
   [ "$status" -ne 0 ]
   git pack-refs --all # packing it is not writing it
@@ -504,12 +512,144 @@ $ZERO $FEATURE refs/heads/main"
   # Changed under its own name it counts again.
   git update-ref refs/remotes/origin/main "$SEED"
   git update-ref refs/remotes/origin/main "$FEATURE"
+  [ ! -e .git/not-origin-main ]
   git update-ref refs/heads/main "$FEATURE"
   # A Main that is level with origin/main casts no doubt on it.
   git update-ref refs/heads/main "$SEED"
-  $told <<<"$ZERO $FEATURE refs/remotes/origin/Main"
+  told "$FEATURE refs/remotes/origin/Main"
   git update-ref refs/heads/main "$FEATURE"
   [ "$(local_main)" = "$FEATURE" ]
+  git update-ref refs/heads/main "$SEED"
+  # Every part of the name counts in any letter case: a remote named Origin.
+  for ref in refs/remotes/Origin/main refs/Remotes/origin/main REFS/remotes/origin/main; do
+    unseen "$SEED"
+    told "$FEATURE $ref"
+    unseen "$FEATURE"
+    run git update-ref refs/heads/main "$FEATURE"
+    [ "$status" -ne 0 ] || { echo "believed: $ref"; false; }
+    unseen "$SEED"
+    git update-ref refs/remotes/origin/main "$FEATURE"
+    [ ! -e .git/not-origin-main ]
+  done
+}
+
+@test "REQ-480: a branch Main on the server that moves does not come back through git gc" {
+  local newer
+  newer="$(git commit-tree -p "$FEATURE" -m newer "$FEATURE^{tree}")"
+  git push -q origin "$newer:refs/heads/newer"
+  # Not from main: its upstream is fetched first, and the shared file is then
+  # called main. Called Main, git gc packs it as origin/Main, and origin/main
+  # reads as it was packed before: FEATURE.
+  git switch -q feature
+  server_set Main "$FEATURE"
+  git fetch -q origin
+  git gc -q
+  server_set Main "$newer"
+  git fetch -q origin || true # there, git reports the write of main as failed
+  git gc -q
+  run git update-ref refs/heads/main "$FEATURE"
+  [ "$status" -ne 0 ]
+  [ "$(local_main)" = "$SEED" ]
+}
+
+@test "REQ-480: every value written to origin/Main stays in doubt, also after an aborted transaction" {
+  local newer third value
+  newer="$(git commit-tree -p "$FEATURE" -m newer "$FEATURE^{tree}")"
+  third="$(git commit-tree -p "$newer" -m third "$FEATURE^{tree}")"
+  told "$FEATURE refs/remotes/origin/Main"
+  unseen "$FEATURE"
+  # Aborted: origin/main keeps the first value.
+  printf 'start\nupdate refs/remotes/origin/Main %s\nprepare\nabort\n' "$newer" | git update-ref --stdin
+  run git update-ref refs/heads/main "$FEATURE"
+  [ "$status" -ne 0 ]
+  # Two spellings in one transaction, the last one noted before.
+  told "$third refs/remotes/origin/MAIN" "$newer refs/remotes/origin/Main"
+  for value in "$FEATURE" "$newer" "$third"; do
+    unseen "$value"
+    run git update-ref refs/heads/main "$value"
+    [ "$status" -ne 0 ] || { echo "believed: $value"; false; }
+  done
+  [ "$(local_main)" = "$SEED" ]
+  # Once each.
+  [ "$(sort .git/not-origin-main)" = "$(printf '%s\n' "$FEATURE" "$newer" "$third" | sort)" ]
+  # Written under its own name, one value counts again and the others do not.
+  unseen "$SEED"
+  git update-ref refs/remotes/origin/main "$newer"
+  git update-ref refs/heads/main "$newer"
+  git update-ref refs/heads/main "$SEED"
+  for value in "$FEATURE" "$third"; do
+    unseen "$value"
+    run git update-ref refs/heads/main "$value"
+    [ "$status" -ne 0 ] || { echo "believed: $value"; false; }
+  done
+  [ "$(ls -d .git/not-origin-main*)" = .git/not-origin-main ]
+}
+
+@test "REQ-480: only the server's main itself ends the doubt, and a Main equal to it raises none" {
+  local newer
+  newer="$(git commit-tree -p "$FEATURE" -m newer "$FEATURE^{tree}")"
+  # origin/main moves to another commit; the doubted one comes back later.
+  told "$FEATURE refs/remotes/origin/Main"
+  git update-ref refs/remotes/origin/main "$newer"
+  unseen "$FEATURE"
+  run git update-ref refs/heads/main "$FEATURE"
+  [ "$status" -ne 0 ]
+  [ "$(local_main)" = "$SEED" ]
+  # main and Main move to one commit together, in either order.
+  unseen "$SEED"
+  told "$newer refs/remotes/origin/Main" "$newer refs/remotes/origin/main"
+  told "$newer refs/remotes/origin/main" "$newer refs/remotes/origin/Main"
+  unseen "$newer"
+  git update-ref refs/heads/main "$newer"
+  [ "$(local_main)" = "$newer" ]
+}
+
+@test "REQ-480: a server's main that is in doubt is believed again by the printed way out" {
+  local plain way
+  run told "$FEATURE refs/heads/main"
+  [ "$status" -eq 1 ]
+  plain="${output#*BLOCKED:}" # what stands before it is not ours
+  [[ "$plain" != *"such as Main"* ]] || return 1
+  # main and Main on the server are one commit, new to this clone.
+  server_set main "$FEATURE"
+  server_set Main "$FEATURE"
+  told "$FEATURE refs/remotes/origin/Main"
+  unseen "$FEATURE"
+  git fetch -q origin main # git has nothing to write, so the doubt stays
+  run git merge -q --ff-only origin/main
+  [ "$status" -ne 0 ]
+  way="$(sed -n 's/^ *\(git update-ref -d .*\)/\1/p' <<<"$output")"
+  [ "$way" = 'git update-ref -d refs/remotes/origin/main && git fetch origin main' ]
+  # The rest of the message is unchanged, and other work gets only that.
+  run told "$FEATURE refs/heads/main"
+  [[ "${output#*BLOCKED:}" == "$plain"$'\n'*"such as Main"* ]] || return 1
+  run told "$(git commit-tree -p "$FEATURE" -m work "$FEATURE^{tree}") refs/heads/main"
+  [ "$status" -eq 1 ]
+  [ "${output#*BLOCKED:}" = "$plain" ]
+  bash -c "$way"
+  git stash -q # what the refused merge left
+  git merge -q --ff-only origin/main
+  [ "$(local_main)" = "$FEATURE" ]
+  # The same from an ordinary fetch, which needs the way out only where the two
+  # are one file; there git also reports the second write as failed.
+  git reset -q --hard "$SEED"
+  unseen "$SEED"
+  git switch -q feature
+  git fetch -q origin || true
+  git switch -q main
+  git merge -q --ff-only origin/main || { git stash -q && bash -c "$way" && git merge -q --ff-only origin/main; }
+  [ "$(local_main)" = "$FEATURE" ]
+  # Where the server's main is not that commit, the way out does not let it in.
+  git reset -q --hard "$SEED"
+  server_set main "$SEED"
+  unseen "$SEED"
+  told "$FEATURE refs/remotes/origin/Main"
+  unseen "$FEATURE"
+  bash -c "$way"
+  [ "$(git rev-parse refs/remotes/origin/main)" = "$SEED" ]
+  run git update-ref refs/heads/main "$FEATURE"
+  [ "$status" -ne 0 ]
+  [ "$(local_main)" = "$SEED" ]
 }
 
 @test "REQ-480: a linked worktree is guarded too" {

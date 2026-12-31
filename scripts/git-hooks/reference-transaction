@@ -37,7 +37,7 @@
 # Read the whole transaction first. One fetch can move origin/main and main
 # together, and then the new origin/main is what main has to match.
 set --
-tip="" other=""
+tip="" others=""
 while read -r _ new ref; do
   case "$new" in
     *[!0]*) ;;
@@ -45,11 +45,11 @@ while read -r _ new ref; do
   esac
   case "$ref" in
     refs/remotes/origin/main) tip="$new" ;;
-    refs/remotes/origin/[Mm][Aa][Ii][Nn]) other="$new" ;;
+    [Rr][Ee][Ff][Ss]/[Rr][Ee][Mm][Oo][Tt][Ee][Ss]/[Oo][Rr][Ii][Gg][Ii][Nn]/[Mm][Aa][Ii][Nn]) others="$others $new" ;;
     [Rr][Ee][Ff][Ss]/[Hh][Ee][Aa][Dd][Ss]/[Mm][Aa][Ii][Nn]) set -- "$@" "$new" "$ref" ;;
   esac
 done
-[ -n "$tip$other$*" ] || exit 0
+[ -n "$tip$others$*" ] || exit 0
 
 # within A B: A is B or an ancestor of it, in the real history (a replace ref, a
 # graft or a forged commit-graph could make new work look old).
@@ -63,24 +63,35 @@ value_of() {
 }
 
 # A server can have a branch Main beside main. On a case-insensitive filesystem a
-# fetch then writes origin/Main over origin/main. Refusing that would end every
-# fetch from such a server, so its value is noted instead, and origin/main is not
-# believed while it holds that value, until a write under its own name changes it
-# (git gc shows it here unchanged). Where Main and main are two files the note
-# changes nothing.
+# fetch then writes origin/Main over origin/main (so does a remote named Origin).
+# Refusing that would end every fetch from such a server, so its value is noted
+# instead, and origin/main is not believed while it holds a noted value, until a
+# write under its own name changes it to that value (git gc shows it here
+# unchanged). Every value stays noted, one per line, because packed-refs can bring
+# an older one back. Where Main and main are two files the note changes nothing.
 note="$(git rev-parse --git-common-dir)/not-origin-main"
 now="$(value_of refs/remotes/origin/main)"
-if [ -n "$other" ] && [ "$other" != "$tip" ] && [ "$other" != "$now" ]; then
-  echo "$other" >"$note" || exit 1
-elif [ -n "$tip" ] && [ "$tip" != "$now" ] && [ "$tip" = "$(cat "$note" 2>/dev/null)" ]; then
-  rm -f "$note" # now it is the server's main
+noted() {
+  grep -qxF -e "$1" "$note" 2>/dev/null
+}
+for value in $others; do
+  [ "$value" = "$now" ] || noted "$value" || echo "$value" >>"$note" || exit 1
+done
+if [ -n "$tip" ] && [ "$tip" != "$now" ] && noted "$tip"; then
+  # Now it is the server's main. Through a second file, so that an interrupted
+  # write loses no other value; grep says 1 when none is left, 2 when it failed.
+  grep -vxF -e "$tip" "$note" >"$note.$$"
+  [ "$?" -gt 1 ] || mv -f "$note.$$" "$note"
+  [ -s "$note" ] || rm -f "$note"
+  rm -f "$note.$$"
 fi
 [ "$#" -gt 0 ] || exit 0
 
+doubted=""
 if [ -z "$tip" ]; then
   tip="$now"
   [ -n "$tip" ] || exit 0
-  [ "$tip" != "$(cat "$note" 2>/dev/null)" ] || tip=""
+  if noted "$tip"; then doubted="$tip" tip=""; fi
 fi
 
 while [ "$#" -gt 0 ]; do
@@ -103,6 +114,12 @@ BLOCKED: local 'main' only moves to a commit that is already on the server.
                   on main:            git merge --ff-only origin/main
                   on another branch:  git fetch . origin/main:main
                   main checked out in another worktree: run that merge there
+MSG
+  # Only the note is in the way: the steps above would not change it.
+  [ -n "$doubted" ] && within "$new" "$doubted" && cat >&2 <<'MSG'
+  If that changes nothing: the server has or had a branch such as Main, which overwrote origin/main here.
+                  Read it again, then update main:
+                  git update-ref -d refs/remotes/origin/main && git fetch origin main
 MSG
   exit 1
 done
