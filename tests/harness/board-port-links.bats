@@ -171,6 +171,7 @@ links_port() {
 links_canonical() {
   case "$1" in
     Child) echo "Parent $3 $2" ;;
+    Successor) echo "Predecessor $3 $2" ;;
     *) echo "$1 $2 $3" ;;
   esac
 }
@@ -213,6 +214,8 @@ links_observe_azuredevops() {
       System.LinkTypes.Hierarchy-Forward) links_canonical Parent "$from" "$to" ;;
       System.LinkTypes.Hierarchy-Reverse) links_canonical Child "$from" "$to" ;;
       System.LinkTypes.Related)           links_canonical Related "$from" "$to" ;;
+      System.LinkTypes.Dependency-Forward) links_canonical Predecessor "$from" "$to" ;;
+      System.LinkTypes.Dependency-Reverse) links_canonical Successor "$from" "$to" ;;
       *) echo "other: relation $rel $from $to" ;;
     esac
   done <"$CASE_DIR/log"
@@ -226,8 +229,12 @@ links_observe_github() {
   repo="$(links_config GITHUB_OWNER)/$(links_config GITHUB_REPO)" project="$(links_config GITHUB_PROJECT_ID)"
   local sub='gh api graphql -f query=mutation($p:ID!,$c:ID!){addSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}'
   local sat='gh api graphql -f query=mutation($p:ID!,$i:ID!,$f:ID!,$v:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{text:$v}}){projectV2Item{id}}}'
+  # The issue that lands later (i) is blocked by the one that lands first (b).
+  local dep='gh api graphql -f query=mutation($i:ID!,$b:ID!){addBlockedBy(input:{issueId:$i,blockingIssueId:$b}){issue{number}}}'
   while IFS= read -r line; do
-    if [[ "$line" =~ ^"$sub"\ -f\ p=I_"$repo"#([0-9]+)\ -f\ c=I_"$repo"#([0-9]+)$ ]]; then
+    if [[ "$line" =~ ^"$dep"\ -f\ i=I_"$repo"#([0-9]+)\ -f\ b=I_"$repo"#([0-9]+)$ ]]; then
+      links_canonical Predecessor "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^"$sub"\ -f\ p=I_"$repo"#([0-9]+)\ -f\ c=I_"$repo"#([0-9]+)$ ]]; then
       links_canonical Parent "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
     elif [[ "$line" =~ ^"$sat"\ -f\ p="$project"\ -f\ i=PVTI_"$repo"#([0-9]+)\ -f\ f=PVTF_satisfies\ -f\ v=#([0-9]+)$ ]]; then
       links_canonical Satisfies "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
@@ -396,6 +403,10 @@ links_rejects() {
   # The right type with the ends the wrong way round.
   dst="$(links_fixture_boards azuredevops <<<'_adapter_link_items() { honest_link_items "$1" "$2" "${3/Child/Parent}"; }')"
   links_rejects "$dst" azuredevops Child "the board got 'Parent 7 9'"
+  dst="$(links_fixture_boards azuredevops <<<'_adapter_link_items() { honest_link_items "$1" "$2" "${3/Successor/Predecessor}"; }')"
+  links_rejects "$dst" azuredevops Successor "the board got 'Predecessor 7 9'"
+  dst="$(links_fixture_boards github <<<'_adapter_link_items() { honest_link_items "$2" "$1" "$3"; }')"
+  links_rejects "$dst" github Predecessor "the board got 'Predecessor 9 7'"
 
   # UNSUPPORTED said while a link is written.
   dst="$(links_fixture_boards azuredevops <<'SH'
@@ -615,11 +626,13 @@ links_check_spellings() {
   # Another case is the same type, shown under the adapter's own spelling.
   for pat in dummy ''; do
     calls+=(link_items "$pat" pArEnT Parent link_items "$pat" cHiLd Child link_items "$pat" rElAtEd Related
-      unlink_items "$pat" pArEnT Parent unlink_items "$pat" rElAtEd Related)
+      unlink_items "$pat" pArEnT Parent unlink_items "$pat" rElAtEd Related
+      link_items "$pat" pReDeCeSsOr Predecessor link_items "$pat" sUcCeSsOr Successor
+      unlink_items "$pat" pReDeCeSsOr Predecessor unlink_items "$pat" sUcCeSsOr Successor)
   done
 
   links_case "$BOARDS" azuredevops
-  jq -n '{id: 7, rev: 4, relations: [("Hierarchy-Forward", "Hierarchy-Reverse", "Related")
+  jq -n '{id: 7, rev: 4, relations: [("Hierarchy-Forward", "Hierarchy-Reverse", "Related", "Dependency-Forward", "Dependency-Reverse")
     | {rel: "System.LinkTypes.\(.)", url: "https://dev.azure.com/o/p/_apis/wit/workItems/9"}]}' >"$CASE_DIR/item.json"
   # One shell for all calls, each in a subshell with its own log and streams.
   # shellcheck disable=SC2016  # expanded by the inner shell
@@ -632,7 +645,7 @@ links_check_spellings() {
     done' _ "$BOARDS" "${calls[@]}"
 
   n=$((${#calls[@]} / 4)) d="$CASE_DIR"
-  [ "$n" -ge 74 ]
+  [ "$n" -ge 114 ]
   for ((i = 1; i <= n; i++)); do
     op="${calls[i * 4 - 4]}" pat="${calls[i * 4 - 3]}" bad="${calls[i * 4 - 2]}" type="${calls[i * 4 - 1]}"
     at="LC_ALL=$1 $op $(printf '%q' "$bad") (PAT '$pat')"

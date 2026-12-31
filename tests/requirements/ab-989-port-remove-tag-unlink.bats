@@ -20,6 +20,10 @@
 #   - github, sourced, with gh stubbed on PATH: the label is removed under its
 #     own spelling, Parent removes the sub-issue, Related is UNSUPPORTED.
 #
+# The order links (Predecessor, Successor; AB#1135) are covered here on the live
+# adapters: what link_items writes and refuses, what unlink_items removes, and
+# what get_relations answers, on GitHub against a stub that keeps the links.
+#
 # Tests named "REQ-509: ..." demonstrate the contract's behavior; "AB989 ..."
 # tests are robustness coverage of the adapters' read-then-write paths.
 #
@@ -593,6 +597,82 @@ patch_body() { grep '^PATCH ' "$STUB_LOG" | tail -1 | sed 's/^PATCH [^ ]* //'; }
   done
 }
 
+# --- azuredevops: order links (AB#1135) ---
+
+# azdo_item <rel>:<id>... — item 7 at rev 4 with these relations, spelled as
+# Azure DevOps answers them (project GUID, "workItems").
+azdo_item() {
+  jq -nc '{id: 7, rev: 4, relations: [$ARGS.positional[] | split(":")
+    | {rel: "System.LinkTypes.\(.[0])", url: "https://dev.azure.com/dummy-org/0f1e-guid/_apis/wit/workItems/\(.[1])"}]}' \
+    --args "$@" >"$STUB_ITEM"
+}
+
+@test "REQ-509: azuredevops — an order link already there is found under either spelling, and nothing is written" {
+  azdo_setup
+  # On item 7: 9 is its Successor (7 before 9), 8 its Predecessor (8 before 7).
+  azdo_item Dependency-Forward:9 Dependency-Reverse:8
+  azdo_live _adapter_link_items 7 9 predecessor
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  azdo_live _adapter_link_items 07 08 Successor
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(patches)" -eq 0 ] || { cat "$STUB_LOG"; return 1; }
+  grep -q '^GET .*/workitems/7?.*expand=relations' "$STUB_LOG"
+
+  # The other direction, another type or another item is not that link.
+  azdo_item Dependency-Reverse:9 Related:9 Hierarchy-Forward:9 Dependency-Forward:19
+  azdo_live _adapter_link_items 7 9 Predecessor
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(patch_body)" = '[{"op":"add","path":"/relations/-","value":{"rel":"System.LinkTypes.Dependency-Forward","url":"https://dev.azure.com/dummy-org/DummyProject/_apis/wit/workitems/9"}}]' ] \
+    || { patch_body; return 1; }
+}
+
+@test "REQ-509: azuredevops — an order link to itself is FAILED before any request, and the platform's refusal is a FAILED that names the circle" {
+  azdo_setup
+  azdo_item
+  local type
+  for type in Predecessor Successor; do
+    azdo_live _adapter_link_items 7 007 "$type"
+    [ "$status" -eq 2 ] || { echo "$type exited $status"; return 1; }
+    [[ "$stderr" == *"before or after itself"* ]] || { echo "$stderr"; return 1; }
+    PATH="$STUBDIR:$PATH" run --separate-stderr _adapter_link_items 7 7 "$type"   # no credential
+    [ "$status" -eq 2 ] || { echo "DRY-RUN $type exited $status: $output"; return 1; }
+    [ ! -s "$STUB_LOG" ] || { cat "$STUB_LOG"; return 1; }
+  done
+
+  export STUB_PATCH_STATUS=400
+  azdo_live _adapter_link_items 7 9 Successor
+  [ "$status" -eq 2 ] || { echo "a refused write exited $status"; return 1; }
+  [[ "$stderr" == *"refuses an order link that would close a circle"* ]] || { echo "$stderr"; return 1; }
+  # Only an order link is explained that way.
+  azdo_live _adapter_link_items 7 9 Related
+  [ "$status" -eq 2 ]
+  [[ "$stderr" != *"circle"* ]] || { echo "$stderr"; return 1; }
+}
+
+@test "REQ-509: azuredevops — unlink_items removes one order link from either end, guarded by test /rev, and declines a missing one" {
+  azdo_setup
+  azdo_item Related:9 Dependency-Reverse:9 Hierarchy-Forward:9 Dependency-Forward:19 Dependency-Forward:9
+  local row type want
+  for row in predecessor:4:Predecessor SUCCESSOR:1:Successor; do
+    IFS=: read -r type want row <<<"$row"
+    : >"$STUB_LOG"
+    azdo_live _adapter_unlink_items 7 09 "$type"
+    [ "$status" -eq 0 ] || { echo "$type: $stderr"; return 1; }
+    [ "$(patches)" -eq 1 ]
+    [ "$(patch_body)" = "[{\"op\":\"test\",\"path\":\"/rev\",\"value\":4},{\"op\":\"remove\",\"path\":\"/relations/$want\"},{\"op\":\"add\",\"path\":\"/fields/System.History\",\"value\":\"Link 7 -> 9 ($row) removed by ab989-test-runner\"}]" ] \
+      || { echo "$type: $(patch_body)"; return 1; }
+  done
+
+  : >"$STUB_LOG"
+  azdo_item Related:9 Dependency-Reverse:9 Dependency-Forward:19
+  azdo_live _adapter_unlink_items 7 9 Predecessor
+  [ "$status" -eq 1 ] || { echo "a missing link exited $status"; return 1; }
+  [ "$(patches)" -eq 0 ]
+  PATH="$STUBDIR:$PATH" run --separate-stderr _adapter_unlink_items 7 9 Successor     # no credential
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[DRY-RUN] Would unlink"*"Successor (System.LinkTypes.Dependency-Reverse)"* ]] || { echo "$output"; return 1; }
+}
+
 # --------------------------------------------------------------------------
 # github adapter — gh stubbed on PATH, every call recorded
 # --------------------------------------------------------------------------
@@ -753,6 +833,171 @@ gh_live() { PATH="$STUBDIR:$PATH" run --separate-stderr "$@"; }
   gh_live _adapter_unlink_items 4 5 Satisfies
   [ "$status" -eq 2 ]
   [[ "$stderr" != *"UNSUPPORTED"* ]]
+}
+
+# --- github: order links (AB#1135) ---
+
+# gh_order_setup <first>:<second>... — gh_setup, with a gh that keeps issue
+# dependencies in $STUB_ORDER (one "<first> <second>" line each: #second is
+# blocked by #first), answers the queries from it and applies the two mutations.
+# An issue number from 900 up is in another repository; #404 does not exist.
+# $STUB_NODE, when set, is the whole answer to a query by node id.
+gh_order_setup() {
+  gh_setup
+  export STUB_ORDER="${BATS_TEST_TMPDIR}/order.txt" STUB_NODE=""
+  printf '%s\n' "$@" | tr ':' ' ' | grep . >"$STUB_ORDER" || true
+  cat >"$STUBDIR/gh" <<'SH'
+#!/bin/bash
+printf '%s\n' "$*" >>"$STUB_LOG"
+[ "$1 $2" != "auth status" ] || exit 0
+[ "$1 $2" = "api graphql" ] || { echo "unexpected gh call: $*" >&2; exit 1; }
+q="" n="" i="" b="" p="" c=""
+for a in "$@"; do
+  case "$a" in query=*) q="${a#*=}" ;; n=*) n="${a#*=}" ;; i=*) i="${a#*=}" ;; b=*) b="${a#*=}" ;; p=*) p="${a#*=}" ;; c=*) c="${a#*=}" ;; esac
+done
+case "$q" in
+  mutation*"{addBlockedBy(input:{issueId:\$i,blockingIssueId:\$b})"*)
+    echo "${b#I_} ${i#I_}" >>"$STUB_ORDER"; echo '{"data":{}}'; exit 0 ;;
+  mutation*"{removeBlockedBy(input:{issueId:\$c,blockingIssueId:\$p})"*)
+    grep -vx "${p#I_} ${c#I_}" "$STUB_ORDER" >"$STUB_ORDER.new"; mv "$STUB_ORDER.new" "$STUB_ORDER"; echo '{"data":{}}'; exit 0 ;;
+  mutation*) echo "unexpected mutation" >&2; exit 1 ;;
+  *"node(id:"*) [ -z "$STUB_NODE" ] || { printf '%s' "$STUB_NODE"; exit 0; }; n="${i#I_}" ;;
+esac
+[ "$n" != 404 ] || { echo "GraphQL: Could not resolve to an Issue with the number of 404." >&2; exit 1; }
+jq -Rn --argjson n "$n" '
+  def issue: {id: "I_\(.)", number: ., repository: {nameWithOwner: (if . >= 900 then "other/repo" else "dummy-owner/Dummy-Repo" end)}};
+  [inputs | split(" ") | map(tonumber)] as $o
+  | ($n | issue) + {parent: null, subIssues: {nodes: []},
+      projectItems: {nodes: [{project: {id: "PVT_dummy"}, sa: null}]},
+      blockedBy: {nodes: [$o[] | select(.[1] == $n) | .[0] | issue]},
+      blocking: {nodes: [$o[] | select(.[0] == $n) | .[1] | issue]}}
+  | {data: {repository: {issue: .}, node: .}}' "$STUB_ORDER"
+SH
+}
+order_links() { sort "$STUB_ORDER" | tr ' \n' ':,'; }
+gh_writes() { grep -c 'mutation' "$STUB_LOG" || true; }
+# gh_refuses <text> <op> <args...> — FAILED (2) saying <text>, no mutation sent.
+gh_refuses() {
+  local text="$1"; shift
+  : >"$STUB_LOG"
+  gh_live "$@"
+  [ "$status" -eq 2 ] || { echo "$* exited $status: $stderr"; return 1; }
+  [[ "$stderr" == *"$text"* ]] || { echo "$*: $stderr"; return 1; }
+  [ "$(gh_writes)" -eq 0 ] || { echo "$* wrote: $(cat "$STUB_LOG")"; return 1; }
+}
+
+@test "REQ-509: github — an order link is an issue dependency: recorded from either end, read back with its direction, and removed" {
+  gh_order_setup
+  gh_live _adapter_link_items 4 5 predecessor
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  gh_live _adapter_link_items 06 05 Successor
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(order_links)" = "4:5,5:6," ] || { order_links; return 1; }
+
+  # The type says what the OTHER issue is, as Parent and Child do here.
+  gh_live _adapter_get_relations 5
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(jq -c . <<<"$output")" = '[{"type":"Predecessor","number":4},{"type":"Successor","number":6}]' ] || { echo "$output"; return 1; }
+
+  # Already there, under either spelling: nothing written.
+  : >"$STUB_LOG"
+  gh_live _adapter_link_items 4 5 Predecessor
+  [ "$status" -eq 0 ]
+  gh_live _adapter_link_items 5 4 Successor
+  [ "$status" -eq 0 ]
+  [ "$(gh_writes)" -eq 0 ] || { cat "$STUB_LOG"; return 1; }
+
+  # Not there: declined, whichever end is named. #404 does not exist.
+  local row
+  for row in "5 4 Predecessor" "4 5 Successor" "4 6 Predecessor" "4 404 Predecessor"; do
+    # shellcheck disable=SC2086  # three arguments
+    gh_live _adapter_unlink_items $row
+    [ "$status" -eq 1 ] || { echo "unlink $row exited $status: $stderr"; return 1; }
+  done
+  gh_live _adapter_link_items 404 4 Predecessor
+  [ "$status" -eq 1 ]
+  gh_live _adapter_link_items 4 404 Predecessor
+  [ "$status" -eq 1 ]
+  [ "$(gh_writes)" -eq 0 ] || { cat "$STUB_LOG"; return 1; }
+
+  gh_live _adapter_unlink_items 5 04 SUCCESSOR
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(order_links)" = "5:6," ] || { order_links; return 1; }
+  gh_live _adapter_unlink_items 5 6 Predecessor
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ -z "$(order_links)" ] || { order_links; return 1; }
+}
+
+@test "REQ-509: github — an order link to itself or one that closes a circle is FAILED and nothing is written" {
+  # 1 before 2 before 3 before 1 is a circle GitHub already holds.
+  gh_order_setup 4:5 5:6 6:7 4:7 1:2 2:3 3:1
+  gh_refuses "before or after itself" _adapter_link_items 4 04 Predecessor
+  [ ! -s "$STUB_LOG" ] || { cat "$STUB_LOG"; return 1; }
+  gh_refuses "would close a circle" _adapter_link_items 5 4 Predecessor
+  gh_refuses "would close a circle" _adapter_link_items 7 4 Predecessor
+  gh_refuses "would close a circle" _adapter_link_items 4 7 Successor
+  gh_refuses "would close a circle" _adapter_link_items 6 4 Predecessor
+
+  # The search ends on a board that holds a circle, and each issue is read once.
+  : >"$STUB_LOG"
+  gh_live _adapter_link_items 7 1 Predecessor
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(grep -c 'node(id:' "$STUB_LOG")" -eq 3 ] || { cat "$STUB_LOG"; return 1; }
+  gh_refuses "would close a circle" _adapter_link_items 3 5 Predecessor
+}
+
+@test "REQ-509: github — an order that cannot be read or is too long is FAILED, never taken as free of a circle" {
+  gh_order_setup 5:6
+  local body
+  for body in '{}' '{"data":{"node":null}}' '{"data":{"node":{"blocking":{"nodes":"x"}}}}' 'not json'; do
+    export STUB_NODE="$body"
+    gh_refuses "a circle cannot be ruled out" _adapter_link_items 4 5 Predecessor
+  done
+  export STUB_NODE=""
+  local i; for i in $(seq 6 206); do echo "$i $((i + 1))"; done >>"$STUB_ORDER"
+  gh_refuses "more than 200 issues" _adapter_link_items 4 5 Predecessor
+
+  # An answer without the list of blocking issues is not "no such link".
+  echo '{"data":{"repository":{"issue":{"id":"I_5"}}}}' >"${BATS_TEST_TMPDIR}/bare.json"
+  # shellcheck disable=SC2016  # written for the stub to expand
+  printf '#!/bin/bash\necho "$*" >>"$STUB_LOG"\n[ "$1" = auth ] || cat "%s"\n' "${BATS_TEST_TMPDIR}/bare.json" >"$STUBDIR/gh"
+  gh_refuses "not an issue with its Predecessor links" _adapter_unlink_items 4 5 Predecessor
+}
+
+@test "REQ-509: github — an order link to an issue in another repository is answered with a null number, never as this repository's" {
+  gh_order_setup 904:5 5:906 4:5
+  gh_live _adapter_get_relations 5
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(jq -c 'sort_by([.type, .number])' <<<"$output")" = \
+    '[{"type":"Predecessor","number":null},{"type":"Predecessor","number":4},{"type":"Successor","number":null}]' ] || { echo "$output"; return 1; }
+  gh_live _adapter_unlink_items 904 5 Predecessor      # not #904 of this repository
+  [ "$status" -eq 1 ]
+  [ "$(gh_writes)" -eq 0 ]
+}
+
+@test "REQ-509: github — a malformed order link is FAILED before any gh call, in any locale, and no-write mode names the order" {
+  gh_order_setup
+  local op bad l
+  for op in _adapter_link_items _adapter_unlink_items; do
+    for l in C "$(ab989_utf8_locale)"; do
+      [ -n "$l" ] || continue
+      for bad in $'Predecessor\xff\e[2J' $'Successor\n' "Successor'"; do
+        LC_ALL="$l" gh_refuses 'link type' "$op" 4 5 "$bad"
+        [ ! -s "$STUB_LOG" ] && [ "$(LC_ALL=C tr -cd '\033\377' <<<"$stderr" | wc -c)" -eq 0 ] \
+          || { echo "$op ($l): a call, or raw bytes: $(printf '%q' "$stderr")"; return 1; }
+      done
+    done
+    for bad in x '@/etc/hosts' -1 ''; do
+      gh_refuses "must be a plain integer" "$op" 4 "$bad" Predecessor
+      gh_refuses "must be a plain integer" "$op" "$bad" 4 Successor
+      [ ! -s "$STUB_LOG" ] || { cat "$STUB_LOG"; return 1; }
+    done
+    BOARD_DRY_RUN=1 gh_live "$op" 5 4 Successor
+    [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+    [[ "$output" == *"[DRY-RUN] Would "*"#4 lands before #5"* ]] || { echo "$op: $output"; return 1; }
+    [ ! -s "$STUB_LOG" ] || { cat "$STUB_LOG"; return 1; }
+  done
+  BOARD_DRY_RUN=1 gh_refuses "before or after itself" _adapter_link_items 4 4 Predecessor
 }
 
 @test "AB989 github — no-write mode announces both writes and makes no board call" {

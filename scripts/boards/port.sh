@@ -121,6 +121,8 @@ update_item() {
 
 # link_items — create a relationship between two work items
 # Usage: link_items <from_id> <to_id> <link_type>
+# link_type says what from is to to: Parent, Child, Related, Satisfies,
+# Predecessor (from lands first) or Successor (docs/board-port.md § link_items)
 # Exit: 0 success, 1 skip (404), 2 error
 link_items() {
   if ! declare -F _adapter_link_items >/dev/null; then
@@ -274,7 +276,7 @@ remove_tag() {
 }
 
 # unlink_items — remove one relationship between two work items (AB#989)
-# Usage: unlink_items <from_id> <to_id> <Parent|Related>
+# Usage: unlink_items <from_id> <to_id> <Parent|Related|Predecessor|Successor>
 # The mirror of link_items: the same (from, to, type) names the same link.
 # Exit: 0 removed, 1 skip (no such link, or either end not found), 2 error
 # (or not supported on this platform, e.g. Related on GitHub)
