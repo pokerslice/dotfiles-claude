@@ -622,7 +622,7 @@ $ZERO $FEATURE refs/heads/main"
   [ "$status" -ne 0 ]
   way="$(way_out "$output")"
   # Fetch first: the next two tests hold what a failed fetch must leave.
-  [ "$way" = 'git fetch origin main && git update-ref -d refs/remotes/origin/main && git update-ref refs/remotes/origin/main FETCH_HEAD' ]
+  [ "$way" = 'git fetch origin refs/heads/main && git update-ref -d refs/remotes/origin/main && git update-ref refs/remotes/origin/main FETCH_HEAD' ]
   # The rest of the message is unchanged, and other work gets only that.
   run told "$FEATURE refs/heads/main"
   [[ "${output#*BLOCKED:}" == "$plain"$'\n'*"such as Main"* ]] || return 1
@@ -690,6 +690,25 @@ $ZERO $FEATURE refs/heads/main"
   run git update-ref refs/heads/main "$FEATURE"
   [ "$status" -ne 0 ]
   [ "$(local_main)" = "$SEED" ]
+}
+
+@test "REQ-480: the printed way out takes the server's branch main, not its tag main" {
+  local way tagged
+  tagged="$(git commit-tree -p "$SEED" -m tagged "$SEED^{tree}")"
+  git push -q origin "$tagged:refs/tags/main"
+  server_set main "$FEATURE"
+  told "$FEATURE refs/remotes/origin/Main"
+  unseen "$FEATURE"
+  run told "$FEATURE refs/heads/main"
+  way="$(way_out "$output")"
+  [ -n "$way" ]
+  bash -c "$way"
+  [ "$(git rev-parse refs/remotes/origin/main)" = "$(server_main)" ]
+  run git update-ref refs/heads/main "$tagged"
+  [ "$status" -ne 0 ]
+  [ "$(local_main)" = "$SEED" ]
+  git merge -q --ff-only origin/main
+  [ "$(local_main)" = "$FEATURE" ]
 }
 
 @test "REQ-480: the printed way out works in a clone with no local main" {
