@@ -85,6 +85,8 @@ mkmarker_runner() {  # mkmarker_runner <dir> <runner-id>
 mkrepo_default() {
   local r="$1" name="$2"
   git init -q --bare -b "$name" "$r.origin.git"
+  # Pushed to here and cloned by a session-context test (AB#1156).
+  fixture_repo_quiet "$r.origin.git"
   git init -q -b "$name" "$r"
   git -C "$r" config user.email tester@example.com
   git -C "$r" config user.name Tester
@@ -254,11 +256,12 @@ _harness_fixture() {
   printf 'cache/\n' >"$seed/.gitignore"          # an unanchored ignore, as in the real repo
   : >"$seed/secrets.env.example"
   git init -q -b main "$seed"
+  fixture_repo_quiet "$seed"   # before the commit: the seed is cloned next (AB#1156)
   git -C "$seed" config user.email t@t; git -C "$seed" config user.name t
   git -C "$seed" config commit.gpgsign false
   git -C "$seed" add -A; git -C "$seed" commit -qm base
   UP="$WORK/up.git"
-  git clone -q --bare "$seed" "$UP"
+  fixture_bare_clone "$seed" "$UP"
   SRC="$WORK/src"
   _clone "$UP" "$SRC"
   git -C "$SRC" tag v1.0.0

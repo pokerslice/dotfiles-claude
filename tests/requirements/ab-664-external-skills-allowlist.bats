@@ -344,7 +344,7 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   "${fxg[@]}" -C "$repo" add -A
   "${fxg[@]}" -C "$repo" commit -q --allow-empty -m "fixture release"
   "${fxg[@]}" -C "$repo" tag v9.9.9
-  "${fxg[@]}" clone -q --bare "$repo" "$BATS_TEST_TMPDIR/origin.git"
+  fixture_bare_clone "$repo" "$BATS_TEST_TMPDIR/origin.git" "${fxg[@]}"
   "${fxg[@]}" -C "$repo" remote set-url origin "$BATS_TEST_TMPDIR/origin.git"
   fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$BATS_TEST_TMPDIR/origin.git"
   run bash "$repo/scripts/install.sh" --no-mcp --release v9.9.9

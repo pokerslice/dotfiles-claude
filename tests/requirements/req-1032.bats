@@ -81,7 +81,7 @@ setup() {
   WS="$PARENT/ws"
   fixture_repo_copy "$BATS_FILE_TMPDIR/template" "$WS"
   ORIGIN="$PARENT/origin.git"
-  git clone -q --bare "$BATS_FILE_TMPDIR/template" "$ORIGIN"
+  fixture_bare_clone "$BATS_FILE_TMPDIR/template" "$ORIGIN"
   g -C "$WS" remote set-url origin "$ORIGIN"
   g -C "$WS" fetch -q --prune origin
   g -C "$WS" remote set-head origin main >/dev/null

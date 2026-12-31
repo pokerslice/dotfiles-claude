@@ -27,6 +27,43 @@
 # of them from one already-built template avoids paying the clone's fixed
 # cost (git init + object walk) more than once per file.
 
+# fixture_repo_quiet REPO — stop git from starting background maintenance in
+# REPO (a work tree or a bare repository), by that repository's own config
+# (AB#1156).
+#
+# commit, fetch and receive-pack end by starting `git maintenance run --auto
+# --detach`, which works under objects/maintenance.lock. A local clone that
+# copies objects/ while that file goes away fails. maintenance.auto=false stops
+# the start. receive.autogc=false also stops receive-pack's, and gc.auto=0 is for
+# a git that runs `gc --auto` instead. A clone does not copy its source's local
+# config, so each repository that is committed in, fetched in or pushed to and
+# then cloned needs its own.
+fixture_repo_quiet() {
+  local gitdir="$1"
+  [ ! -d "$gitdir/.git" ] || gitdir="$gitdir/.git"
+  # `git config` alone would write a `config` file into any directory.
+  if [ ! -f "$gitdir/HEAD" ]; then
+    echo "fixture_repo_quiet: '$1' is not a git repository" >&2
+    return 1
+  fi
+  git --git-dir="$gitdir" config maintenance.auto false &&
+    git --git-dir="$gitdir" config gc.auto 0 &&
+    git --git-dir="$gitdir" config receive.autogc false
+}
+
+# fixture_bare_clone SRC DEST [GIT-COMMAND ...] — the bare origin of a fixture:
+# a bare clone of SRC at DEST, then fixture_repo_quiet DEST. GIT-COMMAND
+# (default: git) runs the clone, so a suite's isolating wrapper stays in effect
+# (fx_git, or "${fxg[@]}"). tests/harness/fixture-repo.bats fails on a bare
+# clone made anywhere else under tests/ that it does not list.
+fixture_bare_clone() {
+  local src="$1" dest="$2"
+  shift 2
+  [ "$#" -gt 0 ] || set -- git
+  "$@" clone -q --bare "$src" "$dest" || return 1
+  fixture_repo_quiet "$dest"
+}
+
 # fixture_repo_build_template REPO_ROOT TEMPLATE_DIR [REL_PATH ...]
 #
 # Clones REPO_ROOT into TEMPLATE_DIR (which must not already exist) and lays
@@ -38,7 +75,9 @@
 fixture_repo_build_template() {
   local repo_root="$1" template_dir="$2"
   shift 2
-  git clone -q --no-hardlinks "$repo_root" "$template_dir"
+  git clone -q --no-hardlinks "$repo_root" "$template_dir" || return 1
+  # Every copy of the template inherits this (AB#1156).
+  fixture_repo_quiet "$template_dir" || return 1
   local rel
   for rel in "$@"; do
     mkdir -p "$(dirname "$template_dir/$rel")"
