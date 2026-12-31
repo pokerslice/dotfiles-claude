@@ -16,8 +16,8 @@
 # refused after a shallow fetch has cut the history). With no
 # refs/remotes/origin/main there is nothing to compare with, and it allows.
 #
-# Git starts it for almost every ref update, a few milliseconds each, so it
-# leaves before running git unless main is in the transaction.
+# Git starts it for almost every ref update, so it leaves before running git
+# unless main is in the transaction.
 #
 # Any ASCII letter case counts as main: on a case-insensitive filesystem (macOS)
 # the ref refs/heads/Main is the same file as refs/heads/main.
@@ -28,10 +28,10 @@
 #
 # It is a guardrail with known ways past it. The list is in docs/security.md
 # § Permissions, "a second layer inside git"; the main ones are git started
-# inside .git or with --git-dir (it then finds no hook, silently), renaming a
-# branch onto main, and git's own settings. There is no override variable of our
-# own, because a command's own environment reaches this hook. The protect-main
-# ruleset is the boundary.
+# inside .git or with --git-dir (when core.hooksPath is relative it then finds no
+# hook, silently), renaming a branch onto main, and git's own settings. There is
+# no override variable of our own, because a command's own environment reaches
+# this hook. The protect-main ruleset is the boundary.
 [ "${1:-}" = prepared ] || exit 0
 
 # Read the whole transaction first. One fetch can move origin/main and main
@@ -77,7 +77,7 @@ BLOCKED: local 'main' only moves to a commit that is already on the server.
   Files in git status from a refused merge, pull or cherry-pick: git stash
                   This also puts your own uncommitted changes in the stash.
   A rebase, am or cherry-pick that is still running: run it again with --abort.
-                  This drops conflicts you resolved; git checkout -b first keeps them.
+                  This drops conflicts you resolved; to keep them, git checkout -b and git commit first.
   Updating main:  git fetch origin, then
                   on main:            git merge --ff-only origin/main
                   on another branch:  git fetch . origin/main:main

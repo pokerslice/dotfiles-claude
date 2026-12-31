@@ -240,13 +240,17 @@ in `home/hooks/`). Limits of what ships:
   `Main` and `main` are one ref file (AB#1142). They are not shipped to other
   projects. The `protect-main` ruleset is the boundary; these are guardrails.
 - **Residual — ways past the two git hooks.** All unenforced here:
-  - git does not find the hooks, and says nothing. `core.hooksPath` is
-    relative, so git looks from the directory it runs the hook in. That is
-    normally the top of the checkout, also for git started in a subdirectory,
+  - git does not find the hooks, and says nothing. `install.sh` sets
+    `core.hooksPath` relative, so git looks from the directory it runs the hook
+    in. That is normally the top of the checkout, also for git started in a subdirectory,
     but not for git started inside `.git`, with `--git-dir`,
     `GIT_DIR` or `GIT_WORK_TREE` from elsewhere, for `git filter-branch`, or for
     a push INTO this clone from another one. The same holds in a checkout whose
-    files predate the hooks or have lost them;
+    files predate the hooks or have lost them. Claude Code's worktree creation
+    rewrites the shared value to the main checkout's absolute path (AB#706).
+    Then the main checkout's files count for every worktree: the cases above
+    are guarded, a worktree without the files too, but while the main checkout
+    stands on a commit without the hooks, no worktree is;
   - git does not run them: `git push --no-verify`, `git send-pack` (no
     `pre-push`), and git's own settings, `core.hooksPath` by config, `-c` or
     `GIT_CONFIG_*`, and `GIT_EXEC_PATH`. Where
@@ -1351,7 +1355,9 @@ outside any sandbox and with the rights of whoever runs git: `pre-commit` on
 every commit, `pre-push` on every push, `reference-transaction` on nearly every
 ref update, a fetch included (AB#1142). An uncommitted edit to one runs at once,
 and a checkout of another branch runs that branch's version. Look at that
-directory before running git in a checkout an agent has written to.
+directory before running git in a checkout an agent has written to. When
+`git config core.hooksPath` prints an absolute path, the files that run in every
+worktree are the ones there, normally the main checkout's: look at those instead.
 `gate-tracked-edit.sh` covers `scripts/**` for the edit tools only.
 
 jq loads `~/.jq` into every program it runs, where a definition can replace a

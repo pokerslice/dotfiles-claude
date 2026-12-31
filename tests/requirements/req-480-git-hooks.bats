@@ -227,13 +227,55 @@ MOVES=(
   run git rebase --continue
   [ "$status" -ne 0 ]
   [[ "$output" == *"A rebase, am or cherry-pick that is still running: run it again with --abort."* ]]
-  [[ "$output" == *"This drops conflicts you resolved; git checkout -b first keeps them."* ]]
+  [[ "$output" == *"This drops conflicts you resolved; to keep them, git checkout -b and git commit first."* ]] || return 1
   git checkout -q -b fix/keep-resolved
+  run git commit -m kept # the rebase has committed it already
+  [[ "$output" == *"nothing to commit"* ]] || return 1
   git rebase --abort
   [ "$(git show fix/keep-resolved:s.txt)" = both ]
   [ "$(git symbolic-ref HEAD)" = refs/heads/main ]
   [ "$(local_main)" = "$ours" ]
   [ -z "$(git status --porcelain)" ]
+}
+
+@test "REQ-480: a resolved am or cherry-pick is kept by the printed way out" {
+  # main and other change s.txt; main's change is on the server already.
+  git switch -q -c other
+  echo other >s.txt
+  git commit -q -a -m other
+  echo second >second.txt
+  git add second.txt
+  git commit -q -m second
+  git switch -q main
+  git switch -q -c theirs
+  echo theirs >s.txt
+  git commit -q -a -m theirs
+  git update-ref refs/remotes/origin/main theirs
+  git switch -q main
+  git merge -q --ff-only theirs
+  git format-patch -q -1 --stdout other~1 >"$TMP/one"
+  git format-patch -q -2 --stdout other >"$TMP/two"
+  local c n=0
+  for c in "am -3 $TMP/one" "am -3 $TMP/two" 'cherry-pick other~2..other' 'cherry-pick other~1'; do
+    n=$((n + 1))
+    run git $c
+    [ "$status" -ne 0 ]
+    echo resolved >s.txt
+    git add s.txt
+    run git ${c%% *} --continue
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"This drops conflicts you resolved; to keep them, git checkout -b and git commit first."* ]] || return 1
+    # Only staged so far: --abort without the commit would drop it.
+    git checkout -q -b "fix/keep-$n"
+    git commit -q -m kept
+    run git ${c%% *} --abort # of a single pick nothing is left to abort
+    [ "$(git show "fix/keep-$n:s.txt")" = resolved ] || { echo "lost: $c"; false; }
+    [ -z "$(git status --porcelain)" ]
+    [ ! -e .git/rebase-apply ]
+    [ ! -e .git/sequencer ]
+    git switch -q main
+    [ "$(local_main)" = "$(git rev-parse theirs)" ]
+  done
 }
 
 @test "REQ-480: after a blocked merge the printed ways out work" {
