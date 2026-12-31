@@ -2,11 +2,12 @@
 #
 # AB#945, spec pass — REQ-568, what /retro reports of a batch's cost.
 #
-# /retro is text an agent follows. These tests read the fixed parts of its
-# contract: the ```retro output block and the commands it gives. They cannot
-# show that an agent running the skill adds the figures up correctly, keeps a
-# gap a gap, or ignores what an agent says about its own cost. The figures
-# themselves are tested in token-ledger.bats.
+# /retro is text an agent follows. The first three tests read the fixed parts of
+# its contract: the ```retro output block and the commands it gives. The tests
+# of § Cost further down run its blocks, which add the figures up, keep a gap a
+# gap and print no record text. None can show that an agent running the skill
+# runs the blocks or copies their lines. The ledger's own figures are tested in
+# token-ledger.bats.
 
 setup() {
   REPO_ROOT="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd -P)"
@@ -70,6 +71,19 @@ ledger_commands() {
   # the report's evidence list has a line for it: yes|no and the command run
   grep -qE '^  [a-z_]*(cost|token|ledger)[a-z_]*: .*yes\|no' <<<"$(field evidence)" \
     || { echo "the retro's evidence list has no line for the token ledger" >&2; return 1; }
+
+  # the command found above may be the contract's own wording: run the skill's
+  # block, and check that a session record reaches the ledger script
+  harness_setup
+  cd "$BATS_TEST_TMPDIR"
+  read_ledger SESSIONS=fake-a FROM=2000-01-01T00:00:00Z TO=2000-01-02T00:00:00Z
+  [ "$status" -eq 0 ]
+  grep -qxF -- "--session" "$HOME/args" || { echo "the skill's block runs the ledger with no --session" >&2; return 1; }
+  grep -qxF -- "$P/fake-a.jsonl" "$HOME/args" || { echo "the session record does not reach the ledger" >&2; return 1; }
+  while IFS= read -r flag; do
+    grep -qE -- "(^|[^a-z-])${flag}([^a-z-]|\$)" <<<"$usage" \
+      || { echo "the skill's block passes ${flag}, which token-ledger.sh does not take" >&2; return 1; }
+  done < <(grep '^--' "$HOME/args")
 }
 
 # --- the runnable blocks of § Cost, on invented ledgers -----------------------
@@ -209,7 +223,10 @@ previous batch: no previous figure, nothing compared
 @test "cost: a row that may not belong to the batch adds to no total, and the ledger still words it so" {
   cost_setup
   gap="the launch time is unknown, so the agent may not belong to the window"
-  grep -qF "$gap" "$LEDGER"
+  grep -qF "$gap" "$LEDGER" || {
+    echo "token-ledger.sh no longer words this gap so: the Add up block of retro/SKILL.md matches on its words" >&2
+    return 1
+  }
   { orch 1 2 3 4; row AB#1 1 reviewer 10 20 30 40 ".gaps = [\"$gap\"]"; } | ledger
   add_up 1
   has "- batch, reviewer (1): input unknown, cache write unknown, cache read unknown, output unknown"
@@ -234,7 +251,10 @@ previous batch: no previous figure, nothing compared
 @test "cost: the closed list of roles is home/agents, name for name" {
   listed="$(cost_block 2 | sed -n 's/^ *def roles: \[\(.*\)\];$/\1/p' | tr -d '" ' | tr ',' '\n' | sort)"
   [ -n "$listed" ]
-  [ "$listed" = "$(cd "$REPO_ROOT/home/agents" && ls -- *.md | sed 's/\.md$//' | sort)" ]
+  [ "$listed" = "$(cd "$REPO_ROOT/home/agents" && ls -- *.md | sed 's/\.md$//' | sort)" ] || {
+    echo "home/agents and the roles in the Add up block of retro/SKILL.md differ: $listed" >&2
+    return 1
+  }
 }
 
 @test "cost: an item the batch did not work is counted, never named, and nothing is kept to post on it" {
@@ -319,6 +339,67 @@ previous batch: no previous figure, nothing compared
   [ "$output" != "$honest" ] || return 1
   [ "$(sed 's/; before .*//; s/; not in the previous batch$//' <<<"$output" | grep '^- ')" = "$(grep '^- ' <<<"$honest")" ]
   jq -S .bodies "$C/cost.json" | cmp - "$BATS_TEST_TMPDIR/honest"
+}
+
+@test "cost: item ids are matched whole and once, also when one is the start of another" {
+  cost_setup
+  { orch 1 2 3 4; row AB#12 1 implementer 10 20 30 40; row AB#1 1 implementer 5 6 7 8
+    row AB#123 1 reviewer 1 1 1 1; } | ledger
+  add_up "12 12"
+  [ "$status" -eq 0 ]
+  has "- AB#12, implementer (1): at least: input 10, cache write 20, cache read 30, output 40"
+  has "- under an item this batch did not work (2): input 6, cache write 7, cache read 8, output 9"
+  [ "$(grep -c '^- AB#' <<<"$output")" -eq 1 ]
+  [ "$(jq -c '.bodies | keys' "$C/cost.json")" = '["12"]' ]
+}
+
+@test "cost: every kind of line a comment can hold is read back as the previous figures" {
+  cost_setup
+  { orch 1 2 3 4; row AB#1 0 test-writer 1 1 1 1; row AB#1 1 implementer null 2 2 2 '.compactions = 1'
+    row AB#1 1 reviewer 3 3 3 3; row AB#1 1 security-reviewer 4 4 4 4; row AB#1 2 debugger 5 5 5 5
+    row AB#1 2 general-purpose 6 6 6 6; } | ledger
+  add_up "1 2"
+  batch_lines="$(grep -c '^- batch, ' <<<"$output")"
+  [ "$batch_lines" -eq 10 ]
+  jq '[.bodies[] | {text: gsub("\n"; " ")}]' "$C/cost.json" >"$C/previous.json"
+  grep -qF "AB#2, no agent (0): input unknown" "$C/previous.json"
+  add_up "1 2" "drain-20000103T000000Z-fake-1"
+  has "previous batch: $BATCH"
+  [ "$(grep -c '^- batch, .*; before ([0-9]*): ' <<<"$output")" -eq "$batch_lines" ]
+  hasnt "not in the previous batch"
+}
+
+@test "cost: the newest earlier batch is the one compared, and a bad copy of it is not replaced by an older one" {
+  cost_setup
+  { orch 10 10 10 10; } | ledger
+  old="batch, orchestrator (1): input 1, cache write 1, cache read 1, output 1"
+  new="batch, orchestrator (1): input 2, cache write 2, cache read 2, output 2"
+  older="drain-19990101T000000Z-fake-1"
+  for order in "old new" "new old"; do
+    : >"$C/previous.json"
+    for which in $order; do
+      if [ "$which" = old ]; then B="$older" said "$old"; else said "$new"; fi
+    done
+    B="$BATCH" said "$old"
+    B="drain-20000103T000000Z-fake-1" said "$old"
+    add_up ""
+    has "previous batch: $BEFORE"
+    grep -qF -- "; before (1): input 2, " <<<"$output"
+  done
+  said "$new and more"
+  add_up ""
+  has "previous batch: no previous figure, nothing compared"
+}
+
+@test "cost: a comment whose heading goes on otherwise gives no previous figure" {
+  cost_setup
+  { orch 10 10 10 10; } | ledger
+  line="batch, orchestrator (1): input 9, cache write 9, cache read 9, output 9"
+  for end in "ledger complete: perhaps" "ledger complete: yes (edited)" "ledger was complete"; do
+    jq -nc --arg t "Token cost by /retro, (n) = agents or sessions: $BEFORE, $end - $line" '[{text: $t}]' >"$C/previous.json"
+    add_up ""
+    has "previous batch: no previous figure, nothing compared" || { echo "taken: $end" >&2; return 1; }
+  done
 }
 
 # --- posting, on the mock board -----------------------------------------------
@@ -460,4 +541,58 @@ $HOME/.claude/projects/*/fake-gone.jsonl
   C="${output#C=}"; add_up 1
   has "- batch, orchestrator (2): input unknown, cache write unknown, cache read unknown, output unknown"
   has "- gap, 1 row(s): the session record is missing or cannot be read"
+}
+
+@test "cost: the previous batch's figures are read from every item in PREV_ITEMS" {
+  harness_setup
+  board_setup
+  add_up "$one $two" "$BEFORE"; post "$one $two"
+  line="batch, orchestrator (1): input 9, cache write 9, cache read 9, output 9"
+  # read, then add up in the folder the read block made
+  compare() {
+    read_ledger SESSIONS=fake-a PREV_ITEMS="$one $two"
+    [ "$status" -eq 0 ] || return 1
+    C="${output#C=}"
+    { orch 1 2 3 4; } | ledger
+    add_up ""
+  }
+  compare
+  has "previous batch: $BEFORE"
+  # a copy that disagrees counts on whichever item it is
+  for id in "$one" "$two"; do
+    cp "$MOCK_BOARD_STATE" "$BATS_TEST_TMPDIR/before.json"
+    bash "$BOARD" add_comment "$id" "Token cost by /retro, (n) = agents or sessions: $BEFORE, ledger complete: yes - $line"
+    compare
+    has "previous batch: no previous figure, nothing compared" || { echo "AB#$id was not read" >&2; return 1; }
+    cp "$BATS_TEST_TMPDIR/before.json" "$MOCK_BOARD_STATE"
+  done
+}
+
+@test "cost: a board that returns the comment as HTML, or with its line breaks, is read the same" {
+  cost_setup
+  { orch 1 2 3 4; row AB#1 1 implementer 10 20 30 40; } | ledger
+  export STORE="$BATS_TEST_TMPDIR/stored" BOARD="$BATS_TEST_TMPDIR/board-stub.sh"
+  unset BOARD_DRY_RUN
+  cat >"$BOARD" <<'STUB'
+case "$1" in
+  add_comment) printf '%s' "$3" >>"$STORE" ;;
+  get_comments)
+    [ -f "$STORE" ] || { echo '[]'; exit 0; }
+    jq -Rs --arg form "$AS" '[{text: (if $form == "html"
+      then split("\n") | "<div>" + join("</div>\n<div>") + "</div><br/>" else . + "\n" end)}]' "$STORE" ;;
+esac
+STUB
+  for as in html lines; do
+    export AS="$as"
+    rm -f "$STORE"
+    : >"$C/previous.json"
+    add_up 1
+    post 1
+    [ "$output" = "AB#1: posted" ]
+    post 1
+    [ "$output" = "AB#1: already posted" ]
+    bash "$BOARD" get_comments 1 >"$C/previous.json"
+    add_up 1 "drain-20000103T000000Z-fake-1"
+    has "previous batch: $BATCH" || { echo "not read back: $as" >&2; return 1; }
+  done
 }
