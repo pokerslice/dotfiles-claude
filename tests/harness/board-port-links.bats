@@ -80,7 +80,7 @@ printf '200'
 SH
   cat >"$STUBDIR/gh" <<'SH'
 #!/bin/bash
-argv="$*" o="" r="" n="" queries=0
+argv="$*" o="" r="" n="" i="" queries=0
 unknown() { printf 'gh unknown %s\n' "${1//$'\n'/ }" >>"$STUB_LOG"; exit 1; }
 [ -z "${GH_HOST-}${GH_REPO-}" ] || unknown "GH_HOST or GH_REPO"
 if [ "$1 $2" = "api graphql" ]; then
@@ -89,7 +89,7 @@ if [ "$1 $2" = "api graphql" ]; then
     case "$1" in -f|-F) ;; *) unknown "api graphql option ${1%%=*}" ;; esac
     # gh reads the value of -F from a file when it starts with '@'.
     case "$1 ${2-}" in "-F "*=@*) unknown "api graphql -F from a file" ;; *=*) ;; *) unknown "api graphql $1 without key=value" ;; esac
-    case "$2" in query=*) queries=$((queries + 1)) ;; o=*) o="${2#o=}" ;; r=*) r="${2#r=}" ;; n=*) n="${2#n=}" ;; esac
+    case "$2" in query=*) queries=$((queries + 1)) ;; o=*) o="${2#o=}" ;; r=*) r="${2#r=}" ;; n=*) n="${2#n=}" ;; i=*) i="${2#i=}" ;; esac
     shift 2
   done
   [ "$queries" -eq 1 ] || unknown "api graphql with $queries queries"
@@ -97,8 +97,21 @@ fi
 printf 'gh %s\n' "${argv//$'\n'/ }" >>"$STUB_LOG"
 case "$argv" in
   "auth status"|"issue comment "*) exit 0 ;;
-  "api graphql "*mutation*) echo '{"data":{}}' ;;
-  "api graphql "*) printf '{"data":{"repository":{"issue":{"id":"I_%s","projectItems":{"nodes":[{"id":"PVTI_%s","project":{"id":"PVT_links"},"fieldValueByName":null}]}}}}}\n' "$o/$r#$n" "$o/$r#$n" ;;
+  "api graphql "*mutation*) [ -z "${STUB_WRITE_FAIL-}" ] || { echo "HTTP 502: Bad Gateway" >&2; exit 1; }; echo '{"data":{}}' ;;
+  # A Project item by its node id: its Satisfies text, or STUB_ITEM_TEXT, the
+  # whole answer (DOWN: a 502).
+  "api graphql "*"node(id:"*)
+    case "${STUB_ITEM_TEXT-}" in
+      DOWN) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
+      "") printf '{"data":{"node":{"id":"%s","fieldValueByName":null}}}\n' "$i" ;;
+      EMPTY) ;;
+      *) printf '%s\n' "$STUB_ITEM_TEXT" ;;
+    esac ;;
+  # An issue with no links yet, in the one Project.
+  "api graphql "*) jq -cn --arg i "$o/$r#$n" --arg r "$o/$r" '{totalCount: 0, nodes: []} as $none
+    | {data: {repository: {issue: {id: "I_\($i)", repository: {nameWithOwner: $r}, parent: null, subIssues: $none,
+        blockedBy: $none, blocking: $none,
+        projectItems: {totalCount: 1, nodes: [{id: "PVTI_\($i)", project: {id: "PVT_links"}, fieldValueByName: null}]}}}}}' ;;
   *) echo "unexpected gh call: $argv" >&2; exit 1 ;;
 esac
 SH
@@ -598,6 +611,65 @@ ROWS
     [ ! -s "$CASE_DIR/out" ] || { cat "$CASE_DIR/out"; return 1; }
     [ ! -s "$CASE_DIR/log" ] || { cat "$CASE_DIR/log"; return 1; }
   done
+}
+
+@test "AB#1135: github refuses an id that is no plain number for every link type, before any request and in DRY-RUN" {
+  local types; types="$(links_types)"
+  links_case "$BOARDS" github
+  # One shell for all calls, each in a subshell.
+  # shellcheck disable=SC2016  # expanded by the inner shell
+  links_env TYPES="$types" bash -c '
+    source "$0/port.sh"; set +e; n=0
+    check() {
+      n=$((n + 1))
+      out="$(set -e; link_items "$2" "$3" "$4" 2>"$HOME/err")"; rc=$?
+      [ "$rc" -eq 2 ] && [ -z "$out" ] && grep -qF "ERROR: link_items ($1)" "$HOME/err" && grep -qF "must be a plain integer" "$HOME/err" \
+        || echo "link_items $2 $3 $4 (BOARD_DRY_RUN: $BOARD_DRY_RUN) exited $rc: $out $(cat "$HOME/err")"
+    }
+    for BOARD_DRY_RUN in "" 1; do
+      for type in $TYPES; do
+        for id in "$@"; do check from_id "$id" 9 "$type"; check to_id 7 "$id" "$type"; done
+      done
+    done
+    echo "checked $n"' "$BOARDS" @/etc/hosts -1 '' '9 8' $'9\n8' 9x >"$CASE_DIR/out"
+  [ "$(cat "$CASE_DIR/out")" = "checked $(($(wc -l <<<"$types") * 24))" ] || { cat "$CASE_DIR/out"; return 1; }
+  [ ! -s "$CASE_DIR/log" ] || { cat "$CASE_DIR/log"; return 1; }
+}
+
+# links_satisfies_text — the text the current case wrote to the Satisfies field.
+links_satisfies_text() { sed -n 's/^gh api graphql .*updateProjectV2ItemFieldValue.* -f v=//p' "$CASE_DIR/log"; }
+
+@test "AB#1135: github Satisfies adds to what the field holds, and writes nothing when it cannot read it" {
+  local item text want left
+  links_case "$BOARDS" github
+  item="PVTI_$(links_config GITHUB_OWNER)/$(links_config GITHUB_REPO)#7"
+  while IFS='|' read -r text want; do
+    : >"$CASE_DIR/log"
+    links_port STUB_ITEM_TEXT="{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":$text}}}" link_items 07 09 Satisfies
+    [ "$rc" -eq 0 ] && [ "$(links_satisfies_text)" = "$want" ] || { echo "$text: exited $rc, wrote '$(links_satisfies_text)': $(cat "$CASE_DIR/err")"; return 1; }
+  done <<'ROWS'
+null|#9
+{"text":null}|#9
+{"text":""}|#9
+{"text":"#11 #12"}|#11 #12 #9
+{"text":"#11 #9"}|#11 #9
+{"text":"#99"}|#99 #9
+ROWS
+
+  for text in DOWN EMPTY 'not json' '{}' '{"data":{"node":null}}' "{\"data\":{\"node\":{\"id\":\"$item\"}}}" \
+      '{"data":{"node":{"id":"PVTI_other","fieldValueByName":null}}}' "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":{}}}}" \
+      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":{\"text\":7}}}}"; do
+    : >"$CASE_DIR/log"
+    links_port STUB_ITEM_TEXT="$text" link_items 7 9 Satisfies
+    [ "$rc" -eq 2 ] && [ -z "$(links_observe_github)" ] || { echo "$text: exited $rc, wrote '$(links_observe_github)'"; return 1; }
+    grep -q 'could not read .*Satisfies.*nothing written' "$CASE_DIR/err" || { cat "$CASE_DIR/err"; return 1; }
+    # The case's directory is TMPDIR too.
+    left="$(find "$CASE_DIR" -name 'board-github*')"
+    [ -z "$left" ] || { echo "$text: left $left"; return 1; }
+  done
+  links_port STUB_WRITE_FAIL=1 link_items 7 9 Satisfies
+  left="$(find "$CASE_DIR" -name 'board-github*')"
+  [ "$rc" -eq 2 ] && [ -z "$left" ] || { echo "a failed write exited $rc, left '$left'"; return 1; }
 }
 
 # links_utf8_locale — a UTF-8 locale of this machine, or nothing.

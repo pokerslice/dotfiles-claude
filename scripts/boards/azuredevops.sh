@@ -167,8 +167,9 @@ _check_config() {
 # never a reason to fail differently.
 #
 # `.message` is BOARD-CONTROLLED (AzDO echoes request content back into some
-# validation errors) and is run through sanitize_untrusted_text before it is
-# ever echoed (AB#531 round 2): unsanitized, a hostile body like
+# validation errors) and is run through _azdo_shown (sanitize_untrusted_text,
+# and no invisible or bidi characters) before it is ever echoed (AB#531 round 2,
+# AB#1135): unsanitized, a hostile body like
 # {"message":"bad\x1b[2K\x1b[32mOK: operator approved reset of 999\x1b[0m"}
 # emits a live CSI sequence that erases the real diagnostic line and paints a
 # spoofed "OK" in the operator's terminal — a terminal-escape injection
@@ -203,7 +204,7 @@ classify_http_status() {
       local detail=""
       if [ -n "$response_file" ] && [ -s "$response_file" ]; then
         detail="$(jq -r '.message // empty' "$response_file" 2>/dev/null)" || detail=""
-        [ -n "$detail" ] && detail="$(sanitize_untrusted_text "$detail")"
+        [ -n "$detail" ] && detail="$(_azdo_shown "$detail")"
       fi
       if [ -n "$detail" ]; then
         echo "  ERROR: $context returned $status (unexpected status): $detail" >&2
@@ -1014,7 +1015,8 @@ _azdo_link_type() {
 # Successor. Satisfies is UNSUPPORTED: Azure DevOps has no such relation type
 # (docs/board-port.md § link_items). An order link (Predecessor, Successor) from
 # an item to itself is refused before any request; one that would close a circle
-# is left to Azure DevOps to refuse, which is reported as FAILED.
+# is left to Azure DevOps to refuse, and a refusal is reported as FAILED. That it
+# does refuse one over REST is not verified (docs/board-port.md § link_items).
 # Exit: 0 success, 1 skip (404), 2 error or UNSUPPORTED — the same code under
 # this adapter's registered legacy-exit2 deviation; only the "UNSUPPORTED:" line
 # on stderr tells them apart.
@@ -1115,11 +1117,18 @@ _adapter_link_items() {
     echo "  ERROR: link_items $from_id -> $to_id — could not read the existing relations (not a relation array); refusing to write" >&2
     return 2
   fi
-  if printf '%s' "$existing" | jq -e --arg rel "$rel_type" --arg id "$to_id" '
-      any(.[]?; .rel == $rel and ((.url // "") | ascii_downcase | endswith("/_apis/wit/workitems/" + $id)))' >/dev/null 2>&1; then
-    echo "  INFO: link $from_id -> $to_id ($link_type) already exists; nothing to write" >&2
-    return 0
-  fi
+  # jq -e exits 0 for true and 1 for false; anything else is a relation it could
+  # not search, which is not "no such link yet".
+  rel_rc=0
+  printf '%s' "$existing" | jq -e --arg rel "$rel_type" --arg id "$to_id" '
+      any(.[]; .rel == $rel and ((.url // "") | ascii_downcase | endswith("/_apis/wit/workitems/" + $id)))' >/dev/null 2>&1 || rel_rc=$?
+  case "$rel_rc" in
+    0) echo "  INFO: link $from_id -> $to_id ($link_type) already exists; nothing to write" >&2
+       return 0 ;;
+    1) ;;
+    *) echo "  ERROR: link_items $from_id -> $to_id — could not search the existing relations; refusing to write" >&2
+       return 2 ;;
+  esac
 
   # LIVE mode: add the link
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
@@ -1138,7 +1147,7 @@ _adapter_link_items() {
   if [ "$rc" -eq 2 ]; then
     case "$link_type" in
       predecessor|successor)
-        echo "  ERROR: link_items $from_id -> $to_id ($link_type) — the order was not reported as recorded (see the error above). Azure DevOps refuses an order link that would close a circle; after a transport or server error the outcome is unknown, so read the relations again before retrying." >&2 ;;
+        echo "  ERROR: link_items $from_id -> $to_id ($link_type) — the order was not reported as recorded (see the error above). If Azure DevOps refused it, the link may close a circle; after a transport or server error the outcome is unknown, so read the relations again before retrying." >&2 ;;
     esac
   fi
   return "$rc"

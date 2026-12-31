@@ -472,7 +472,8 @@ relation types API of this project's organisation, read 2026-12-28, lists none).
   exit `2` there, and only stderr tells them apart: an `UNSUPPORTED:` line for
   the first, an `Error:` or `ERROR:` line for the second.
 - **`github`** appends the reference to the Story's `Satisfies` Project field,
-  so `GH_FIELD_SATISFIES_ID` must be configured there.
+  so `GH_FIELD_SATISFIES_ID` must be configured there. When it cannot read what
+  the field holds, the call is FAILED and the field is not written.
 - **`mock`** stores the relation under its own name.
 
 **`Predecessor` and `Successor` (AB#1135, contract 1.2.0)** record the order in
@@ -487,13 +488,18 @@ write these links. <!-- DEFERRED: AB#1137 -->
 A link from an item to itself, or one that would close a circle directly or
 through other items, is FAILED and nothing is written. A self-link is refused
 before any request, in no-write mode too. An id that is not a plain integer is
-FAILED the same way. No-write mode does not look for a circle.
+FAILED the same way. No-write mode does not look for a circle. On `azuredevops`
+the refusal of a circle is the platform's, see below.
+
+When the write itself fails, by a timeout or a server error for example, the call
+is FAILED too, but on `azuredevops` and `github` the link may be there all the
+same: read the relations again before retrying.
 
 - **`azuredevops`** writes `System.LinkTypes.Dependency-Forward` on `from_id`
   for `Predecessor` and `System.LinkTypes.Dependency-Reverse` for `Successor`
   (names and direction from the relation types API of this project's
   organisation, read 2026-12-28). The adapter does not look for a circle: it
-  relies on Azure DevOps to refuse one, and reports that refusal as FAILED.
+  relies on Azure DevOps to refuse one, and reports a refusal as FAILED.
   Microsoft documents for this link type that "an error appears when you attempt
   to create circular relationships"
   ([link type reference](https://learn.microsoft.com/en-us/azure/devops/boards/queries/link-type-reference?view=azure-devops)).
@@ -503,11 +509,18 @@ FAILED the same way. No-write mode does not look for a circle.
   by" the earlier one (GraphQL `addBlockedBy`, `removeBlockedBy`, `blockedBy`
   and `blocking`, as in
   [GitHub's public schema](https://docs.github.com/public/fpt/schema.docs.graphql)).
-  GitHub's documentation does not say whether it refuses a circle, so the
-  adapter follows the order from the later issue, one read per issue, before it
-  writes. If that order cannot be read, or holds more than 200 issues, the call
-  is FAILED. Best-effort: a link that another runner adds between the reads and
-  the write is not seen. Checked against stubs, never on a live repository.
+  GitHub's documentation does not say whether it refuses a circle, so before it
+  writes, the adapter follows the order back from the earlier issue, through what
+  each issue is blocked by, one read per issue. The call is FAILED and nothing is
+  written when more than 200 issues come before it, or when one of those lists,
+  or that of the later issue, is not whole: malformed, shorter than its
+  `totalCount`, or with a `null` for an issue. So an issue with a hidden blocker
+  cannot be given another one through this adapter, and an issue that comes after
+  it cannot be made to come before a third. Best-effort: a link that another
+  runner adds between the reads and the write is not seen. Checked against stubs,
+  never on a live repository. Not verified: how GitHub answers a blocker that the
+  token may not see. One that it left out of the list and of the count would go
+  unnoticed.
 - **`mock`** looks for a circle in the stored relations, under the board lock.
 
 **Idempotent on `azuredevops` and `mock` (AB#665).** If the identical relation
@@ -532,13 +545,16 @@ would otherwise reject the duplicate relation.
     whitespace-only body, non-JSON, several JSON documents, a top-level
     `null`, array or string, and a string-typed `relations`. `get_relations`
     applies the same rule and reports FAILED rather than a relation set.
+    `link_items` also refuses relations it cannot search, one that is not an
+    object for example.
   - **Read as "no relations" (`[]`), so the link IS written:** a work-item object
     with no `relations` key (`{}`) or with `"relations": null`. This is the safe
     direction: at worst it writes a link that already exists, and AzDO's own
     duplicate rejection then makes the call FAILED. It never wrongly reports
     PERFORMED.
-  `Predecessor` and `Successor` follow the same rule through their own two
-  relation types.
+
+  `Predecessor` and `Successor` are read and matched the same way, through their
+  own two relation types.
 - **`mock`** treats Related as symmetric, and treats `Parent(a,b)` and
   `Child(b,a)` as the same link, and `Predecessor(a,b)` and `Successor(b,a)`.
   It matches `link_type` ignoring case, as the
@@ -547,6 +563,8 @@ would otherwise reject the duplicate relation.
 - **`github`** is not idempotent: a repeated Related adds another cross-reference
   comment. A repeated Satisfies, though, is already deduplicated, and a repeated
   Predecessor or Successor writes nothing.
+  Both ids must be plain integers for every link type; anything else is FAILED
+  before any request.
 
 ### query_ready
 
@@ -709,9 +727,14 @@ link, after `link_items 4 5 Predecessor` (4 lands first):
 | `github` | `{"type":"Successor","number":5}` | `{"type":"Predecessor","number":4}` | what the **other** issue is: `Predecessor` names an issue that lands first |
 | `mock` | `{"type":"Predecessor","id":5}` | `{"type":"Successor","id":4}` | what the item **asked about** is: `Successor` names an item that lands first |
 
-On `github` an order link to an issue in another repository, or to one that
-GitHub does not show, has `"number": null`. The caller then knows that there is
-such a link and that it cannot resolve it.
+On `github` the parent, the sub-issues and the order links are the issue's own;
+only `Satisfies` needs the issue to be in the configured Project. An order link
+to an issue in another repository, or one that GitHub answers as `null`, has
+`"number": null`, and so has one extra entry when a list holds fewer issues than
+its `totalCount`. Such an entry means "there is an order link here that cannot be
+resolved", never "none". An answer without the issue or without its order lists
+is FAILED. That GitHub answers `null` for an issue the token may not see is not
+verified on a live repository.
 
 ### list_items
 
@@ -892,11 +915,15 @@ the second. A caller that cannot read stderr treats every non-zero exit as
 - **GitHub** — `Parent` removes the native sub-issue relation (`removeSubIssue`)
   when `to_id`'s parent is `from_id` in the configured repository.
   `Predecessor` and `Successor` remove the issue dependency (`removeBlockedBy`)
-  when the later issue is blocked by the earlier one there. `Related`
+  when the later issue is blocked by the earlier one there. "There" is the
+  repository GitHub says the issue is in, so a rename does not hide a link.
+  `Related`
   is UNSUPPORTED: `link_items` records it as a cross-reference comment, and a
   comment is not a link that can be removed. The caller decides whether to
   proceed without it. An answer that succeeds but carries no issue object is
-  FAILED, never "no link".
+  FAILED, never "no link". So is an order link that is not in a list which is
+  not whole (`link_items`); one that is in it is removed. After a failed write,
+  read the relations again: its outcome is unknown.
 - **mock** — removes the relation under the board lock. Related is symmetric,
   `Parent(a,b)` is the same link as `Child(b,a)`, and `Predecessor(a,b)` as
   `Successor(b,a)`, as in `link_items`.
