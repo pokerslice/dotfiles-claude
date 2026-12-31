@@ -296,7 +296,7 @@ azdo_setup() {
   STUBDIR="${BATS_TEST_TMPDIR}/stub"
   mkdir -p "$STUBDIR"
   export STUB_LOG="${BATS_TEST_TMPDIR}/curl.log" STUB_ITEM="${BATS_TEST_TMPDIR}/item.json"
-  export STUB_GET_STATUS="" STUB_PATCH_STATUS=""
+  export STUB_GET_STATUS="" STUB_PATCH_STATUS="" STUB_PATCH_BODY="" STUB_PATCH_EXIT=""
   : >"$STUB_LOG"
   cat >"$STUBDIR/curl" <<'SH'
 #!/bin/bash
@@ -312,8 +312,11 @@ case "$method" in
     if [ -n "${STUB_GET_STATUS:-}" ]; then echo '{"message":"stub"}' >"$out"; printf '%s' "$STUB_GET_STATUS"; exit 0; fi
     cat "$STUB_ITEM" >"$out"; printf '200' ;;
   PATCH)
+    [ -z "${STUB_PATCH_EXIT:-}" ] || exit "$STUB_PATCH_EXIT"
     if [ -n "${STUB_PATCH_STATUS:-}" ]; then
-      echo '{"message":"TF401289: the test operation on /rev failed"}' >"$out"; printf '%s' "$STUB_PATCH_STATUS"; exit 0
+      body="${STUB_PATCH_BODY:-}"
+      [ -n "$body" ] || body='{"message":"TF401289: the test operation on /rev failed"}'
+      echo "$body" >"$out"; printf '%s' "$STUB_PATCH_STATUS"; exit 0
     fi
     echo '{}' >"$out"; printf '200' ;;
   *) echo '{"message":"unexpected request in stub"}' >"$out"; printf '404' ;;
@@ -673,6 +676,23 @@ azdo_item() {
   [[ "$output" == *"[DRY-RUN] Would unlink"*"Successor (System.LinkTypes.Dependency-Reverse)"* ]] || { echo "$output"; return 1; }
 }
 
+@test "REQ-509: azuredevops — a refused order link carries the platform's own reason, and a lost request is not reported as a refusal" {
+  azdo_setup
+  azdo_item
+  export STUB_PATCH_STATUS=400
+  export STUB_PATCH_BODY='{"$id":"1","message":"stub refusal: this link would create a circular relationship","errorCode":0}'
+  azdo_live _adapter_link_items 7 9 Predecessor
+  [ "$status" -eq 2 ] || { echo "a refused write exited $status"; return 1; }
+  [[ "$stderr" == *"returned 400"*"stub refusal: this link would create a circular relationship"* ]] || { echo "$stderr"; return 1; }
+
+  # curl 28, a timeout: FAILED too, told apart only by what stderr says.
+  export STUB_PATCH_EXIT=28
+  azdo_live _adapter_link_items 7 9 Predecessor
+  [ "$status" -eq 2 ] || { echo "a lost request exited $status"; return 1; }
+  [[ "$stderr" == *"request did not complete"*"outcome is unknown"* ]] || { echo "$stderr"; return 1; }
+  [[ "$stderr" != *"returned 400"* ]] || { echo "$stderr"; return 1; }
+}
+
 # --------------------------------------------------------------------------
 # github adapter — gh stubbed on PATH, every call recorded
 # --------------------------------------------------------------------------
@@ -861,7 +881,13 @@ case "$q" in
   mutation*"{removeBlockedBy(input:{issueId:\$c,blockingIssueId:\$p})"*)
     grep -vx "${p#I_} ${c#I_}" "$STUB_ORDER" >"$STUB_ORDER.new"; mv "$STUB_ORDER.new" "$STUB_ORDER"; echo '{"data":{}}'; exit 0 ;;
   mutation*) echo "unexpected mutation" >&2; exit 1 ;;
-  *"node(id:"*) [ -z "$STUB_NODE" ] || { printf '%s' "$STUB_NODE"; exit 0; }; n="${i#I_}" ;;
+  *"node(id:"*)
+    case "$STUB_NODE" in
+      "") n="${i#I_}" ;;
+      DOWN) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
+      GONE) echo "GraphQL: Could not resolve to a node with the global id of '$i'." >&2; exit 1 ;;
+      *) printf '%s' "$STUB_NODE"; exit 0 ;;
+    esac ;;
 esac
 [ "$n" != 404 ] || { echo "GraphQL: Could not resolve to an Issue with the number of 404." >&2; exit 1; }
 jq -Rn --argjson n "$n" '
@@ -962,6 +988,50 @@ gh_refuses() {
   # shellcheck disable=SC2016  # written for the stub to expand
   printf '#!/bin/bash\necho "$*" >>"$STUB_LOG"\n[ "$1" = auth ] || cat "%s"\n' "${BATS_TEST_TMPDIR}/bare.json" >"$STUBDIR/gh"
   gh_refuses "not an issue with its Predecessor links" _adapter_unlink_items 4 5 Predecessor
+}
+
+@test "REQ-509: github — a failed read while following the order is FAILED and nothing is written" {
+  gh_order_setup 5:6
+  local how
+  # GONE is what reads as DECLINED on the first issue; part way it is FAILED.
+  for how in DOWN GONE; do
+    export STUB_NODE="$how"
+    gh_refuses "a circle cannot be ruled out" _adapter_link_items 4 5 Predecessor
+  done
+}
+
+@test "REQ-509: github — a circle is found along any branch, and exactly 200 issues may be followed" {
+  # #4 blocks 5 and 10; 11 is reached through 10 only, after 5 has added to the queue.
+  gh_order_setup 4:5 4:10 5:6 10:11
+  gh_refuses "would close a circle" _adapter_link_items 11 4 Predecessor
+
+  # 6 through 205 come after #5: 200 issues.
+  local i
+  { echo "5 6"; for i in $(seq 6 204); do echo "$i $((i + 1))"; done; } >"$STUB_ORDER"
+  : >"$STUB_LOG"
+  gh_live _adapter_link_items 4 5 Predecessor
+  [ "$status" -eq 0 ] || { echo "200 issues: $stderr"; return 1; }
+  [ "$(grep -c 'node(id:' "$STUB_LOG")" -eq 200 ] || { grep -c 'node(id:' "$STUB_LOG"; return 1; }
+  grep -qx "4 5" "$STUB_ORDER" || return 1
+  # One more, and the same link is refused.
+  { echo "5 6"; for i in $(seq 6 205); do echo "$i $((i + 1))"; done; } >"$STUB_ORDER"
+  gh_refuses "more than 200 issues" _adapter_link_items 4 5 Predecessor
+}
+
+@test "REQ-509: github — unlink_items removes the named order link of several, and an issue GitHub does not show is still listed" {
+  gh_order_setup 4:5 6:5 7:5
+  gh_live _adapter_unlink_items 6 5 Predecessor
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(order_links)" = "4:5,7:5," ] || { order_links; return 1; }
+
+  # A null node in the list: GitHub holds the link and will not show the issue.
+  echo '{"data":{"repository":{"issue":{"parent":null,"subIssues":{"nodes":[]},"projectItems":{"nodes":[{"project":{"id":"PVT_dummy"},"sa":null}]},"blockedBy":{"nodes":[null]},"blocking":{"nodes":[null]}}}}}' \
+    >"${BATS_TEST_TMPDIR}/hidden.json"
+  # shellcheck disable=SC2016  # written for the stub to expand
+  printf '#!/bin/bash\n[ "$1" = auth ] || cat "%s"\n' "${BATS_TEST_TMPDIR}/hidden.json" >"$STUBDIR/gh"
+  gh_live _adapter_get_relations 5
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(jq -c . <<<"$output")" = '[{"type":"Predecessor","number":null},{"type":"Successor","number":null}]' ] || { echo "$output"; return 1; }
 }
 
 @test "REQ-509: github — an order link to an issue in another repository is answered with a null number, never as this repository's" {
