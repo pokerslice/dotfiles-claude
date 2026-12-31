@@ -852,6 +852,25 @@ runtime is not its declared release. None carries a runner-id field. A `permissi
   - **`/retro`** reads them as data about the batch, beside the local record.
   Like the batch markers, all of this is a **skill instruction**, not enforced
   by code — the same kind of residual as AB#684.
+- **Batch cost comments.** At the close `/retro` posts one `Token cost by /retro`
+  comment on each item the batch worked (`home/skills/retro/cost.sh`), public
+  where the board or repository is. It is derived from the local session
+  transcripts, and holds token figures, counts, item and round numbers, the batch
+  id, whether the ledger was complete, the names of the harness's own agents and
+  fixed words. The script takes a figure only if it is a number and any other
+  agent type as "other", so no text, path, session id or model name of a
+  transcript is in it. It is an ordinary comment: anyone who can comment can
+  forge one, and whoever can delete comments can delete one. That can change,
+  stall or suppress the **comparison** the next batch makes, never a batch's own
+  figures or its time window: no comment supplies them, and `cost.sh report`
+  prints them before it reads any comment. Malformed or contradictory figures
+  are refused and reported as a finding. Posting has to read the items it posts
+  on, so a comment can stall it, and a foreign cost comment for the same batch on
+  any of its items **stops the posting** for all of them, and `/retro` says so.
+  Between `report` and `post` the comments wait in a new file that only the
+  operator's account can read; `post` publishes nothing from it that is not in
+  the form `report` writes. That form is no proof of origin: the same account can
+  write such a file.
 - **Drain comment holds.** Before the § 1 batch approval, and again before each
   claim, the drain reads every candidate Story's comments through the port and
   leaves out any Story a comment puts on hold — a human decision not to drain
@@ -1671,8 +1690,10 @@ results, on by default; `home/skills/retro/SKILL.md` relies on them). The
 transcripts are not written by the harness, are not tamper-proof (they are
 plain files under `~/.claude`), and are subject to Claude Code's retention
 cleanup, so they are evidence on the local machine only for as long as they
-survive. Beyond those four, nothing is exported or alerted on: a SIEM can alert
-on these signals automatically only if you have opted in to Claude Code
+survive. Beyond those four, nothing is exported or alerted on, with one
+exception: the token totals `/retro` derives from the transcripts and posts on
+the board (§ What the harness provides today, *Batch cost comments*). A SIEM can
+alert on these signals automatically only if you have opted in to Claude Code
 telemetry and export it to a backend.
 
 ### Immediate containment
