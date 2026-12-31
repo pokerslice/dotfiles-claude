@@ -49,6 +49,19 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 [ ! -f "$REPO_DIR/home/hooks/jq-neutral.sh" ] \
   || . "$REPO_DIR/home/hooks/jq-neutral.sh"
+# What a release is, and the comparison of a release's copy with its manifest, are
+# shared with the merge gate (AB#1041): home/hooks/lib.sh of the same copy this
+# script lies in, a clone's or a release's, never another's. It only defines
+# functions. A command in it that fails, in a clone somebody is working in, ends no
+# run and decides nothing (REQ-1029: --check answers the same from every
+# workspace); a function it does not define is missed where it is needed, and
+# then nothing is verified and nothing put into effect (main, release_verify_copy).
+# One that does not parse is not sourced at all: bash 3.2 ends the run at such a
+# file, whatever follows the source. An unset variable or an exit at its top level
+# still ends the run, with nothing changed.
+# shellcheck source=/dev/null
+[ ! -f "$REPO_DIR/home/hooks/lib.sh" ] || ! "$BASH" -n "$REPO_DIR/home/hooks/lib.sh" 2>/dev/null \
+  || . "$REPO_DIR/home/hooks/lib.sh" || true
 CLAUDE_DIR="$HOME/.claude"
 # This script's own repo-relative path. Derived, not spelled, because
 # --print-projection lists it: the projection DEFINITION is projected content
@@ -947,7 +960,7 @@ skills_report_unlisted() {
   return 0
 }
 
-# ── --print-projection (AB#698 / REQ-710) ────────────────────────────────────
+# ── --print-projection (AB#698 / REQ-1032) ───────────────────────────────────
 # What the runtime is projected FROM, as data — the exact content of
 # home/hooks/projection.list (a test asserts byte equality, so the two cannot
 # drift; regenerate with `bash scripts/install.sh --print-projection >
@@ -962,11 +975,11 @@ skills_report_unlisted() {
 #   content  not linked, but the runtime is derived from it (rendered settings,
 #            the projection definition itself)
 #
-# The merge-to-main runtime-currency gate reads this list — from the default
-# branch, as a git blob — and EXECUTES NOTHING (home/hooks/lib.sh
-# hook_runtime_currency). It is derived here from the projection definitions
-# above rather than restated, so a new projection cannot be added without the
-# gate comparing it. Pure — touches nothing.
+# The merge gate reads this list — from the installed release, whose bytes it has
+# compared with the manifest — to know which links ~/.claude must hold, and
+# EXECUTES NOTHING (home/hooks/lib.sh hook_runtime_currency). It is derived here
+# from the projection definitions above rather than restated, so a new projection
+# cannot be added without the gate judging its link. Pure — touches nothing.
 print_projection() {
   local link target
   printf '%s\n' '# home/hooks/projection.list — what the runtime is projected from (AB#698).'
@@ -981,9 +994,9 @@ print_projection() {
   # skips a symlinked child ("a symlink is never projected"). project_skills
   # also gates on the AB#664 allowlist, which this map does not encode: a real
   # directory that holds a symlink is linked only when allowlisted (otherwise
-  # the gate expects a link that is not there, and reports the runtime stale,
-  # never current), and an allowlisted symlinked child is linked though the
-  # gate does not look at it (install.sh --check judges it).
+  # the gate expects a link that is not there, and refuses, never passes), and an
+  # allowlisted symlinked child is linked though the gate does not look at it
+  # (install.sh --check judges it).
   printf 'each|%s|%s|*/|\n' "$SKILLS_SRC_REL" "$SKILLS_LINK_REL"
   printf 'each|%s|%s|%s|%s\n' "$FORGE_SRC_REL" "$FORGE_LINK_REL" "$FORGE_PORT_GLOB" "$FORGE_NOT_PROJECTED"
   printf 'content|%s|||\n' "$SETTINGS_BASE_REL"
@@ -1102,8 +1115,8 @@ runtime_entry() {
 #                                          directories are read-only (a-w)
 #   <store>/releases/<tag>/.release.json   manifest: tag, commit, tree, the
 #                                          origin it was verified against; per
-#                                          file its path, git blob id and
-#                                          sha256; per symlink its target
+#                                          file its path, git blob id, sha256
+#                                          and git mode; per symlink its target
 #   <store>/origin                         the pinned origin: one URL, mode 0444,
 #                                          written by --set-origin alone. Every
 #                                          release is asked from it
@@ -2460,13 +2473,9 @@ store_sweep() {
   return 0
 }
 
-# A release name: a tag that is also a plain directory name.
-release_name_ok() {
-  case "$1" in
-    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._+-]*|*.lock|*..*) return 1 ;;
-  esac
-  [ "${#1}" -le 128 ]
-}
+# A release name is hook_release_name_ok's to judge (home/hooks/lib.sh): a tag that
+# is also a plain directory name. Without that file no name is one.
+release_name_ok() { hook_release_name_ok "$1"; }
 
 # release_case_collision <tag> — print the release in the store whose name
 # differs from <tag> only in letter case, and return 0; 1 when there is none.
@@ -2520,73 +2529,7 @@ release_pointer() {
 # release_manifest_problem <dir> <tag> — print why <dir> is not release <tag> by
 # its manifest's shape, and return 1; nothing and 0 when the manifest describes
 # it. Content is judged by release_verify_copy.
-release_manifest_problem() {
-  local m="$1/$RELEASE_MANIFEST"
-  if [ -L "$m" ] || [ ! -f "$m" ]; then
-    echo "has no manifest ($RELEASE_MANIFEST)"
-    return 1
-  fi
-  if ! jq -e --arg tag "$2" --arg schema "$RELEASE_SCHEMA" \
-      '.schema == $schema and .tag == $tag and (.commit | type == "string")
-       and (.tree | type == "string")
-       and (.files | type == "array") and (.files | length > 0)
-       and (.files | all(type == "object" and (.path | type == "string")
-                         and (.sha256 | type == "string") and (.blob | type == "string")))
-       and ((.links // []) | type == "array")
-       and ((.links // []) | all(type == "object" and (.path | type == "string") and (.target | type == "string")))' \
-      "$m" >/dev/null 2>&1; then
-    echo "has a manifest that does not describe release $2"
-    return 1
-  fi
-  return 0
-}
-
-# link_target_problem <link path in the release> <target> — why a symlink in a
-# release could point outside it (SR-11), or nothing. Admitted: a relative
-# target whose leading '..' components climb no higher than the release root,
-# followed by no '..' at all. That shape stays inside the release however other
-# links inside it resolve (each obeys the same rule), where a '..' after a
-# component could climb out through a link to a shallower directory.
-link_target_problem() {
-  local path="$1" target="$2" depth=0 c seen_name=0
-  local -a parts=()
-  case "$target" in
-    '') echo "has an empty target"; return 1 ;;
-    /*) echo "has an absolute target ($(show_text "$target"))"; return 1 ;;
-  esac
-  IFS=/ read -r -a parts < <(printf '%s\n' "$path")
-  for c in ${parts[@]+"${parts[@]}"}; do
-    [ -z "$c" ] || depth=$((depth + 1))
-  done
-  depth=$((depth - 1))
-  parts=()
-  IFS=/ read -r -a parts < <(printf '%s\n' "$target")
-  for c in ${parts[@]+"${parts[@]}"}; do
-    case "$c" in
-      ''|.) ;;
-      ..)
-        if [ "$seen_name" -eq 1 ]; then echo "has a '..' after a name in its target ($(show_text "$target"))"; return 1; fi
-        depth=$((depth - 1))
-        if [ "$depth" -lt 0 ]; then echo "points above the release ($(show_text "$target"))"; return 1; fi
-        ;;
-      *) seen_name=1 ;;
-    esac
-  done
-  return 0
-}
-
-# The hasher for sha256, as an array in RELEASE_HASHER (sha256sum, else shasum).
-RELEASE_HASHER=()
-release_hasher() {
-  [ "${#RELEASE_HASHER[@]}" -eq 0 ] || return 0
-  if command -v sha256sum >/dev/null 2>&1; then
-    RELEASE_HASHER=(sha256sum)
-  elif command -v shasum >/dev/null 2>&1; then
-    RELEASE_HASHER=(shasum -a 256)
-  else
-    return 1
-  fi
-}
+release_manifest_problem() { hook_release_manifest_problem "$1" "$2"; }
 
 # release_published <dir> <tag> — is the copy of release <tag> in the store
 # still a PUBLISHED release (SR-15)? Its manifest names the commit it was
@@ -2626,142 +2569,53 @@ release_published() {
   return 0
 }
 
-# release_exec_problem <dir> <paths file> — print the first file under <dir>
-# whose execute bit is not what the release's tree records, and return 1 (SR-32);
-# nothing and 0 when none differs. <paths file> lists the tree's executable files
-# (git mode 100755), one per line, sorted (LC_ALL=C). As release_export writes
-# them, an executable has all three execute bits (0555) and any other file, the
-# manifest included, has none (0444): a hook without its bit exits 126, which
-# Claude Code does not read as a refusal. Then the first entry with any other
-# permission changed (AB#1039): a file that is not exactly 0444 or 0555, above all
-# one you can write, or a directory not everyone can read and search.
-release_exec_problem() {
-  local p
-  p="$( (cd "$1" && find . -type f -perm -111 -print) | sed 's|^\./||' | LC_ALL=C sort \
-        | LC_ALL=C comm -23 "$2" -)" || { printf 'its execute bits could not be read'; return 1; }
-  if [ -n "$p" ]; then
-    printf '%s is not executable, but the release has it executable' "$(show_text "${p%%$'\n'*}")"
-    return 1
-  fi
-  p="$( (cd "$1" && find . -type f \( -perm -100 -o -perm -010 -o -perm -001 \) -print) | sed 's|^\./||' | LC_ALL=C sort \
-        | LC_ALL=C comm -13 "$2" -)" || { printf 'its execute bits could not be read'; return 1; }
-  if [ -n "$p" ]; then
-    printf '%s is executable, but the release does not have it executable' "$(show_text "${p%%$'\n'*}")"
-    return 1
-  fi
-  p="$(cd "$1" && find . \( -type f ! -perm 444 ! -perm 555 \) -o \( -type d ! -perm -555 \) | LC_ALL=C sort)" \
-    || { printf 'its permissions could not be read'; return 1; }
-  if [ -n "$p" ]; then
-    p="${p%%$'\n'*}" p="${p#./}"
-    printf '%s has mode %s, not the one a release is sealed with' "$(show_text "$p")" "$(perms "$1/$p")"
-    return 1
-  fi
-  return 0
-}
-
 # release_verify_copy <dir> <tag> — is the copy of release <tag> in the store
-# exactly what its manifest says (SR-5, R5)? Every file is re-hashed (sha256
-# and git blob id) and every link re-read; anything the manifest does not list
-# — a file, a link, a directory, a fifo — is refused, as is a link target that
-# could leave the release (SR-11), anything not owned by you or writable by
-# group/others, and a directory or a file you can write (a release is sealed
-# read-only, SR-20, AB#1039). The manifest itself is then anchored to the commit it names, read
-# from the fresh repository that commit was fetched into from origin
+# exactly what its manifest says (SR-5, R5), and the manifest what origin
+# publishes? The first half is hook_release_copy_problem (home/hooks/lib.sh), the
+# comparison the merge gate runs too: every file re-hashed, every link re-read,
+# nothing added or missing, only yours to write and sealed. Then what only a run
+# with a fresh repository can tell: the manifest is anchored to the commit it
+# names, read from the repository that commit was fetched into from origin
 # (release_published, or release_verify_tag for a re-rolled tag — never the
-# clone's objects, SR-16): that commit's tree must be the manifest's, file by
-# file, and every file's mode the one it was sealed with (release_exec_problem). Prints
+# clone's objects, SR-16): each file's git blob id must be the one the manifest
+# records, that commit's tree must be the manifest's, file by file, and every
+# file's mode the one it was sealed with (hook_release_exec_problem). Prints
 # the problem and returns 1, or prints a one-line summary and returns 0.
 release_verify_copy() (
   # t is not local (the function is a subshell): bash 3.2 runs the EXIT trap when
   # the locals are gone, and its complaint would name this script's path raw.
-  local dir="$1" tag="$2" why commit tree n_files n_links p want got lt differs
+  local dir="$1" tag="$2" why commit tree n_files n_links p lt lm modes differs
+  declare -F hook_release_copy_problem >/dev/null \
+    || { echo "cannot be verified: this copy of install.sh has no home/hooks/lib.sh of its own beside it that defines the comparison"; exit 1; }
   why="$(release_manifest_problem "$dir" "$tag")" || { echo "$why"; exit 1; }
-  release_hasher || { echo "cannot be re-hashed: neither sha256sum nor shasum is on PATH"; exit 1; }
   # Its temp files live in the run's work directory in the store (SR-23): with
   # none, there is nothing to verify against, and nowhere else is used.
   [ -n "$RUN_WORK" ] && [ -d "$RUN_WORK" ] || { echo "cannot be verified: the run has no work directory in the release store${RUN_WORK_WHY:+ ($RUN_WORK_WHY)}"; exit 1; }
   t="$(mktemp -d "$RUN_WORK/install-verify.XXXXXX")" || { echo "cannot be verified: no temp directory in the run's work directory"; exit 1; }
   trap 'rm -rf "$t"' EXIT
-  p="$(cd "$dir" && find . \( ! -user "$(id -u)" -o \( \( -perm -020 -o -perm -002 \) ! -type l \) \) -print 2>/dev/null | head -n 1)"
-  if [ -n "$p" ]; then
-    echo "holds $(show_text "${p#./}"), which is not yours, or which group or others can write"
-    exit 1
-  fi
-  if ! jq -r '.files[] | [.path, .sha256, .blob] | @tsv' "$dir/$RELEASE_MANIFEST" >"$t/files.tsv" \
+  why="$(hook_release_copy_problem "$dir" "$tag")" || { echo "${why:-could not be compared with its manifest}"; exit 1; }
+  # The manifest records each file's git mode, or, written before AB#1041, none.
+  modes="$(jq -r '.files | all(has("mode"))' "$dir/$RELEASE_MANIFEST")" || modes=''
+  if ! jq -r '.files[] | [.path, .blob] + (if has("mode") then [.mode] else [] end) | @tsv' "$dir/$RELEASE_MANIFEST" >"$t/files.tsv" \
      || ! jq -r '(.links // [])[] | [.path, .target] | @tsv' "$dir/$RELEASE_MANIFEST" >"$t/links.tsv"; then
     echo "has a manifest that cannot be read"
     exit 1
   fi
   cut -f1 "$t/files.tsv" >"$t/fpaths"
-  cut -f1 "$t/links.tsv" >"$t/lpaths"
-  n_files="$(wc -l <"$t/fpaths" | tr -d ' ')" n_links="$(wc -l <"$t/lpaths" | tr -d ' ')"
-  # What is there, by type, against what the manifest lists.
-  { cat "$t/fpaths"; printf '%s\n' "$RELEASE_MANIFEST"; } | LC_ALL=C sort >"$t/want.f"
-  LC_ALL=C sort "$t/lpaths" >"$t/want.l"
-  (cd "$dir" && find . -mindepth 1 -type f -print) | sed 's|^\./||' | LC_ALL=C sort >"$t/got.f"
-  (cd "$dir" && find . -mindepth 1 -type l -print) | sed 's|^\./||' | LC_ALL=C sort >"$t/got.l"
-  (cd "$dir" && find . -mindepth 1 ! -type f ! -type l ! -type d -print) | sed 's|^\./||' >"$t/got.o"
-  if ! cmp -s "$t/want.f" "$t/got.f" || ! cmp -s "$t/want.l" "$t/got.l" || [ -s "$t/got.o" ]; then
-    # DEFERRED: AB#1134 (CR-16)
-    p="$(LC_ALL=C comm -3 "$t/want.f" "$t/got.f" | head -n 1)"
-    [ -n "$p" ] || p="$(LC_ALL=C comm -3 "$t/want.l" "$t/got.l" | head -n 1)"
-    [ -n "$p" ] || p="$(head -n 1 "$t/got.o")"
-    case "$p" in
-      $'\t'*) echo "holds $(show_text "${p#$'\t'}"), which its manifest does not list (or not as that type)" ;;
-      *) echo "is missing $(show_text "$p"), which its manifest lists (or holds it as another type)" ;;
-    esac
-    exit 1
-  fi
-  # Directories: only the parents of what the manifest lists.
-  { cat "$t/fpaths" "$t/lpaths"; } | while IFS= read -r p; do
-    while :; do
-      case "$p" in */*) p="${p%/*}"; printf '%s\n' "$p" ;; *) break ;; esac
-    done
-  done | LC_ALL=C sort -u >"$t/want.d"
-  (cd "$dir" && find . -mindepth 1 -type d -print) | sed 's|^\./||' | LC_ALL=C sort >"$t/got.d"
-  if ! cmp -s "$t/want.d" "$t/got.d"; then
-    echo "holds the directory $(show_text "$(LC_ALL=C comm -13 "$t/want.d" "$t/got.d" | head -n 1)"), which its manifest does not account for"
-    exit 1
-  fi
-  # Sealed: no directory of a release may be written, by you either (SR-20).
-  p="$(cd "$dir" && find . -type d -perm -200 -print 2>/dev/null | head -n 1)"
-  if [ -n "$p" ]; then
-    p="${p#./}"
-    echo "holds the directory $(show_text "${p:-.}") writable — a release is sealed read-only once exported"
-    exit 1
-  fi
-  # Content: sha256 and git blob id of every file.
-  # DEFERRED: AB#1134 (R23)
-  (cd "$dir" && tr '\n' '\0' <"$t/fpaths" | xargs -0 "${RELEASE_HASHER[@]}") 2>/dev/null \
-    | cut -c1-64 >"$t/sha" || {
-      p="$(cd "$dir" && find . -type f ! -perm -400 -print 2>/dev/null | head -n 1)"
-      echo "could not be re-hashed${p:+: you cannot read $(show_text "${p#./}")}"
-      exit 1
-    }
-  # Hashed inside the release dir with discovery stopped above it: no clone is
-  # needed (an installer run from anywhere can verify), and none is read.
+  n_files="$(wc -l <"$t/fpaths" | tr -d ' ')" n_links="$(wc -l <"$t/links.tsv" | tr -d ' ')"
+  # The git blob id of every file: hashed inside the release dir with discovery
+  # stopped above it: no clone is needed (an installer run from anywhere can
+  # verify), and none is read.
   (cd "$dir" && "${REL_GIT_ENV[@]}" GIT_CEILING_DIRECTORIES="${dir%/*}" \
      git "${REL_GIT_OPTS[@]}" hash-object --no-filters --stdin-paths <"$t/fpaths") \
      >"$t/blob" 2>/dev/null || { echo "could not be re-hashed (git hash-object)"; exit 1; }
-  paste "$t/fpaths" "$t/sha" "$t/blob" >"$t/got.tsv"
-  if ! cmp -s "$t/files.tsv" "$t/got.tsv"; then
-    p="$(paste -d '\n' "$t/files.tsv" "$t/got.tsv" | paste - - | awk -F'\t' '$1"\t"$2"\t"$3 != $4"\t"$5"\t"$6 { print $1; exit }')"
+  cut -f1,2 "$t/files.tsv" >"$t/want.tsv"
+  paste "$t/fpaths" "$t/blob" >"$t/got.tsv"
+  if ! cmp -s "$t/want.tsv" "$t/got.tsv"; then
+    p="$(paste "$t/want.tsv" "$t/got.tsv" | awk -F'\t' '$1"\t"$2 != $3"\t"$4 { print $1; exit }')"
     echo "has $(show_text "${p:-a file}") whose content is not what its manifest records"
     exit 1
   fi
-  # Links: the recorded target, of a shape that stays inside the release.
-  while IFS=$'\t' read -r p want; do
-    [ -n "$p" ] || continue
-    got="$(readlink "$dir/$p")"
-    if [ "$got" != "$want" ]; then
-      echo "has the link $(show_text "$p") pointing to $(show_text "$got"), not to $(show_text "$want") as its manifest records"
-      exit 1
-    fi
-    if ! why="$(link_target_problem "$p" "$got")"; then
-      echo "has the link $(show_text "$p"), which $why"
-      exit 1
-    fi
-  done <"$t/links.tsv"
   # Anchor the manifest to the commit as origin holds it: fetched into the
   # fresh repository by the caller (no clone is read).
   commit="$(jq -r '.commit' "$dir/$RELEASE_MANIFEST")" tree="$(jq -r '.tree' "$dir/$RELEASE_MANIFEST")"
@@ -2775,17 +2629,18 @@ release_verify_copy() (
   fi
   : >"$t/exec.git"
   fresh_git ls-tree -r -z --full-tree "$commit" 2>/dev/null | while IFS= read -r -d '' p; do
-    lt="${p%%$'\t'*}"
+    lt="${p%%$'\t'*}" lm=''
     case "${lt%% *}" in
       100755) printf '%s\n' "${p#*$'\t'}" >>"$t/exec.git" ;;
     esac
+    [ "$modes" != true ] || lm=$'\t'"${lt%% *}"
     case "${lt%% *}" in
       120000) printf '%s\tL%s\n' "${p#*$'\t'}" "${lt##* }" ;;
-      *) printf '%s\t%s\n' "${p#*$'\t'}" "${lt##* }" ;;
+      *) printf '%s\t%s%s\n' "${p#*$'\t'}" "${lt##* }" "$lm" ;;
     esac
   done | LC_ALL=C sort >"$t/git.tsv"
   {
-    cut -f1,3 "$t/files.tsv"
+    cat "$t/files.tsv"
     # DEFERRED: AB#1134 (CR-18)
     while IFS=$'\t' read -r p lt; do
       [ -n "$p" ] || continue
@@ -2798,8 +2653,7 @@ release_verify_copy() (
     echo "has a manifest that does not match commit $commit file by file ($(show_text "${differs%%$'\t'*}"))"
     exit 1
   fi
-  LC_ALL=C sort -o "$t/exec.git" "$t/exec.git"
-  if ! why="$(release_exec_problem "$dir" "$t/exec.git")"; then
+  if ! why="$(hook_release_exec_problem "$dir" "$(cat "$t/exec.git")")"; then
     echo "does not have the file modes of commit $commit: $why"
     exit 1
   fi
@@ -2929,7 +2783,7 @@ release_reachable() {
 # written through a link, and on a case-insensitive filesystem a link that
 # folds onto a directory already written fails rather than redirecting it. A
 # path with an unsafe component, or a link whose target could leave the
-# release (link_target_problem's rule), is refused. Argument vector:
+# release (hook_link_target_problem's rule, home/hooks/lib.sh), is refused. Argument vector:
 # <release dir> <tree listing> <git cat-file --batch command...>.
 # DEFERRED: AB#1134 (CR-17)
 # shellcheck disable=SC2016  # perl source, not shell
@@ -3076,18 +2930,19 @@ release_export() {
   while IFS= read -r -d '' rec; do
     case "$rec" in 100755\ *) printf '%s\n' "${rec#*$'\t'}" ;; esac
   done <"$x/tree" | LC_ALL=C sort >"$x/exec"
-  if ! why="$(release_exec_problem "$dir" "$x/exec")"; then
+  if ! why="$(hook_release_exec_problem "$dir" "$(cat "$x/exec")")"; then
     bad "the export of $tag does not have the file modes of its tree: $why"
     return 1
   fi
-  # The manifest: per file its path, sha256 and blob id; per link its target;
+  # The manifest: per file its path, sha256, blob id and git mode (just proven to
+  # be the one on disk); per link its target;
   # the pinned origin it was verified against (which holds no password).
-  if ! release_hasher; then
+  if ! hook_release_hasher; then
     bad "neither sha256sum nor shasum is on PATH — the manifest of $tag cannot be written"
     return 1
   fi
   # DEFERRED: AB#1134 (R23)
-  (cd "$dir" && tr '\n' '\0' <"$x/files" | xargs -0 "${RELEASE_HASHER[@]}") | cut -c1-64 >"$x/sums" \
+  (cd "$dir" && tr '\n' '\0' <"$x/files" | xargs -0 "${HOOK_RELEASE_HASHER[@]}") | cut -c1-64 >"$x/sums" \
     || { bad "could not compute sha256 of the export of $tag"; return 1; }
   paste "$x/files" "$x/sums" "$x/oids" >"$x/filemap"
   : >"$x/linkmap"
@@ -3096,11 +2951,13 @@ release_export() {
     printf '%s\t%s\n' "$p" "$(readlink "$dir/$p")" >>"$x/linkmap"
   done <"$x/links"
   if ! jq -n --arg schema "$RELEASE_SCHEMA" --arg tag "$tag" --arg commit "$commit" \
+      --rawfile execs "$x/exec" \
       --arg tree "$REL_TREE" --arg origin "$ORIGIN_URL" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       --rawfile files "$x/filemap" --rawfile links "$x/linkmap" '
-      {schema: $schema, tag: $tag, commit: $commit, tree: $tree, origin: $origin, installed_at: $at,
+      ($execs | split("\n") | map(select(length > 0) | {key: ., value: true}) | from_entries) as $x
+      | {schema: $schema, tag: $tag, commit: $commit, tree: $tree, origin: $origin, installed_at: $at,
        files: [$files | split("\n")[] | select(length > 0) | split("\t")
-               | {path: .[0], sha256: .[1], blob: .[2]}],
+               | {path: .[0], sha256: .[1], blob: .[2], mode: (if $x[.[0]] then "100755" else "100644" end)}],
        links: [$links | split("\n")[] | select(length > 0) | split("\t") | {path: .[0], target: .[1]}]}' \
       >"$dir/$RELEASE_MANIFEST"; then
     bad "could not write the manifest of $tag"
@@ -3115,20 +2972,30 @@ release_export() {
   return 0
 }
 
-# release_record_origin <dir> <tag> — the manifest of release <tag>, already
-# verified against its commit as the pinned origin publishes it, records another
-# origin: record the pinned one, with one rename(2). So the release in effect can
-# be rolled out again after its origin moved (CR-25), without a moment in which
-# `current` names nothing. The release is open for writing for that rename alone
-# (release_open). Under --dry-run it is only named.
-release_record_origin() {
-  local m="$1/$RELEASE_MANIFEST" new rc=0
-  [ "$(jq -r '.origin // empty' "$m" 2>/dev/null)" != "$ORIGIN_URL" ] || return 0
-  act "record the pinned origin ($(origin_show "$ORIGIN_URL")) in the manifest of $2"
+# release_record <dir> <tag> — the manifest of release <tag>, already verified
+# against its commit as the pinned origin publishes it, records another origin, or
+# no file modes: record the pinned one, and the modes, with one rename(2). So the
+# release in effect can be rolled out again after its origin moved (CR-25), and the
+# merge gate, which has only the manifest to judge a mode by, can judge a release
+# that an installer from before AB#1041 exported; neither leaves a moment in which
+# `current` names nothing. The modes are read from the files, which
+# release_verify_copy has just held against the commit's tree. The release is open
+# for writing for that rename alone (release_open). Under --dry-run it is only named.
+release_record() {
+  local m="$1/$RELEASE_MANIFEST" new what='' execs rc=0
+  [ "$(jq -r '.origin // empty' "$m" 2>/dev/null)" = "$ORIGIN_URL" ] \
+    || what="the pinned origin ($(origin_show "$ORIGIN_URL"))"
+  jq -e '.files | all(has("mode"))' "$m" >/dev/null 2>&1 || what="$what${what:+ and }the mode of every file"
+  [ -n "$what" ] || return 0
+  act "record $what in the manifest of $2"
   do_apply || return 0
-  if ! new="$(mktemp "$RUN_WORK/manifest.XXXXXX")" \
-     || ! jq --arg o "$ORIGIN_URL" '.origin = $o' "$m" >"$new" || ! chmod 444 "$new"; then
-    bad "could not write a manifest of $2 that records the pinned origin — the old one is unchanged"
+  if ! execs="$(cd "$1" && find . -type f -perm -100 -print | sed 's|^\./||')" \
+     || ! new="$(mktemp "$RUN_WORK/manifest.XXXXXX")" \
+     || ! jq --arg o "$ORIGIN_URL" --arg e "$execs" '
+          ($e | split("\n") | map(select(length > 0) | {key: ., value: true}) | from_entries) as $x
+          | .origin = $o | .files |= map(.mode = (if $x[.path] then "100755" else "100644" end))' "$m" >"$new" \
+     || ! chmod 444 "$new"; then
+    bad "could not write a manifest of $2 that records $what — the old one is unchanged"
     return 1
   fi
   release_open "$2" || return 1
@@ -3272,18 +3139,20 @@ check_source_settings() {
 # check_tools — the tools the installed harness and this installer depend on.
 # Run by --check and by every preflight (CR-12).
 check_tools() {
-  # The projected hooks parse their stdin with jq. Without it they cannot read a
-  # tool call at all, so they allow everything — and their evidence log, also
-  # built with jq, cannot record that they did. A harness whose gates are inert
-  # is not an installed harness, so this is a failure, not a warning.
+  # The projected hooks parse their stdin with jq. Without it the default-branch
+  # guard and the forge-landing gate allow every call; the merge gate refuses one
+  # whose raw text may hold the governed merge, and the tracked-edit gate an edit
+  # in a project that declares protected paths, and both allow the rest. All that
+  # is left in the evidence log is a jq-free record of each. That is not an
+  # installed harness, so this is a failure, not a warning.
   # "Available" is the neutral jq RUNNING (AB#1054): a jq that is only found, such
   # as a version-manager shim that needs $HOME, fails every call under the
   # hooks' HOME=/dev/null, and the gates read each failure as "no match".
-  local jq_bin
+  local jq_bin without='the default-branch guard and the forge-landing gate allow every call, the merge gate refuses whatever may hold the governed merge, and the tracked-edit gate every edit in a project that declares protected paths'
   if ! jq_bin="$(type -P jq 2>/dev/null)" || [ -z "$jq_bin" ]; then
-    bad "jq is not on PATH — the projected hooks would be INERT (every gate allows, nothing is logged)"
+    bad "jq is not on PATH — without it $without"
   elif ! jq -n true >/dev/null 2>&1; then
-    bad "jq at $jq_bin does not run with HOME=/dev/null — the projected hooks run every jq that way, so they would be INERT (a version-manager shim that finds its jq through \$HOME does this)"
+    bad "jq at $jq_bin does not run with HOME=/dev/null — the projected hooks run every jq that way (a version-manager shim that finds its jq through \$HOME fails so), and without it $without"
   else
     ok "jq is available — the governance hooks can run"
   fi
@@ -3442,7 +3311,8 @@ link_to() {
     act "link $at → $to"
     return 0
   fi
-  if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+  # To its last byte: a target that ends in a newline is another target.
+  if [ -L "$link" ] && [ "$(readlink -n "$link" && printf .)" = "$target." ]; then
     ok "$at → $to"
     return 0
   fi
@@ -4372,6 +4242,9 @@ check_projection() {
       [ "$HANDED" -eq 0 ] || SRC_UNVERIFIED=''
       ok "$CHECK_TAG is published: origin ($(origin_show "$REL_PUB_ORIGIN"), recorded at rollout) names commit $commit as $CHECK_TAG"
       ok "$CHECK_WHY"
+      # What the merge gate has to judge a mode by (release_record).
+      jq -e '.files | all(has("mode"))' "$CHECK_DIR/$RELEASE_MANIFEST" >/dev/null 2>&1 \
+        || bad "the manifest of the release in effect, $CHECK_TAG, records no file modes (an earlier installer wrote it), so the merge gate cannot judge the release and refuses every merge of a harness repository — run '$SELF_CMD' (it records them)"
       ;;
   esac
   if [ "$HANDED" -eq 0 ]; then
@@ -5754,7 +5627,7 @@ put_into_effect() {
 
   # And it is the release: as fetched from the origin that is pinned. A re-rollout
   # of the release in effect may find another origin in its manifest, and records
-  # the pinned one (release_record_origin).
+  # the pinned one (release_record).
   commit="$(jq -r '.commit // empty' "$SRC_DIR/$RELEASE_MANIFEST" 2>/dev/null)" || commit=''
   url="$(jq -r '.origin // empty' "$SRC_DIR/$RELEASE_MANIFEST" 2>/dev/null)" || url=''
   origin_pin_read || handoff_refuse "no usable origin is pinned"
@@ -5939,6 +5812,7 @@ put_rollout() {  # <release in effect, or nothing> <commit>
   STAGE='' REPO_DIR="$dest" SRC_DIR="$dest"
   release_close "$tag" || { bad "could not seal $dest read-only"; return 0; }
   [ -z "$retired" ] || remove_tree "$retired"
+  release_record "$dest" "$tag" || return 0
 
   switch_begin "$tag" "$cur" || return 0
   apply_pass
@@ -5998,6 +5872,7 @@ put_rollback() {  # <release in effect>
     apply_pass
     return 0
   fi
+  release_record "$SRC_DIR" "$prev" || return 0
   switch_begin "$prev" "$cur" || return 0
   apply_pass
   switch_end || return 0
@@ -6043,7 +5918,7 @@ put_repair() {
     say "  repair of $RELEASE_TAG refused — nothing was changed"
     return 0
   fi
-  [ "$MODE" != release ] || release_record_origin "$SRC_DIR" "$RELEASE_TAG" || return 0
+  release_record "$SRC_DIR" "$RELEASE_TAG" || return 0
   apply_pass
   settings_settle
   machine_steps
@@ -6133,6 +6008,13 @@ main() {
     say ""
     check_workspace
     return $?
+  fi
+
+  # Every mode from here on judges a release, by what home/hooks/lib.sh defines.
+  if ! declare -F hook_release_copy_problem >/dev/null; then
+    say ""
+    bad "this copy of install.sh has no home/hooks/lib.sh beside it that defines the comparison of a release with its manifest — nothing was judged or changed; run a whole clone's copy, or a release's own"
+    return 1
   fi
 
   store_resolve || true

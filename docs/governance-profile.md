@@ -49,7 +49,7 @@ fails if this block has drifted.
 | `landing` | `queue` > `pr-ci` > `none` | how a change reaches the default branch |
 | `containment` | `sandbox-exec` > `throwaway-home` > `none` | how much of the machine a headless runner can reach |
 | `batch_approval` | `interactive` > `auto-allowed` | whether an operator approves a batch before it runs |
-| `runtime_currency` | `gate` > `advisory` | what happens when the installed runtime is stale |
+| `runtime_currency` | `gate` > `advisory` | what happens when the installed runtime is not the release declared for the machine |
 
 ### Profiles
 

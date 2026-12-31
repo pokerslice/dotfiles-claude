@@ -101,11 +101,12 @@ setup() {
   FAKE_HOME="$t/home"
   FX_REPO="$t/repo"
   OUTSIDE="$t/outside"
-  mkdir -p "$FAKE_HOME" "$OUTSIDE" "$FX_REPO/scripts" "$FX_REPO/.claude" "$FX_REPO/home/skills"
+  mkdir -p "$FAKE_HOME" "$OUTSIDE" "$FX_REPO/scripts" "$FX_REPO/.claude" "$FX_REPO/home/skills" "$FX_REPO/home/hooks"
   export HOME="$FAKE_HOME"
   fixture_installer_env
   SKILLS="$FAKE_HOME/.claude/skills"
   cp "$REPO_ROOT/scripts/install.sh" "$REPO_ROOT/scripts/governance-profile.sh" "$FX_REPO/scripts/"
+  cp "$REPO_ROOT/home/hooks/lib.sh" "$FX_REPO/home/hooks/"   # install.sh sources it (AB#1041)
   cp "$REPO_ROOT/$ALLOW_REL" "$FX_REPO/$ALLOW_REL"
   cp "$REPO_ROOT/.claude/gate.json" "$FX_REPO/.claude/gate.json"
   skill_dir "$FX_REPO/home/skills/alpha"
@@ -331,7 +332,7 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
     || skip "this environment refuses writes to a .claude/hooks path (a Claude Code sandbox does), so a full install cannot run here"
   local repo="$BATS_TEST_TMPDIR/clone"
   fixture_repo_build_template "$REPO_ROOT" "$repo" \
-    "scripts/install.sh" "$ALLOW_REL" "scripts/governance-profile.sh" ".claude/gate.json" \
+    "scripts/install.sh" "home/hooks/lib.sh" "$ALLOW_REL" "scripts/governance-profile.sh" ".claude/gate.json" \
     "home/settings.base.json" "scripts/git-hooks/pre-commit" ".gitleaks.toml"
   chmod +x "$repo/scripts/git-hooks/pre-commit"
   # AB#1037: the harness in effect is a published RELEASE (REQ-1029), and the

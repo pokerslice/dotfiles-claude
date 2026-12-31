@@ -47,8 +47,10 @@ unset _hook_lib_dir
 # is also built with jq, cannot even record that it happened. That is a silent,
 # total loss of governance, so it gets a loud warning and a jq-free log line.
 #
-# The one exception is the tracked-edit gate in a GATED project (AB#986): there
-# a missing jq denies, because a gate that a missing host tool switches off is a
+# Two gates do not. The merge gate refuses a call whose raw text may hold the
+# merge onto the default branch (gate-runtime-currency.sh, AB#1041). The
+# tracked-edit gate refuses an edit in a GATED project (AB#986): there a missing
+# jq denies, because a gate that a missing host tool switches off is a
 # gate that can be switched off. It finds the edited path without jq
 # (hook_nojq_tool_paths) and asks only whether its toplevel holds a
 # .claude/gate.json other than the literal empty declaration {"protected":[]},
@@ -136,7 +138,8 @@ hook_jq_cause() {
 }
 
 # hook_require_jq <hook> — returns non-zero when jq is missing, after warning on
-# stderr and recording the fault. Callers then exit 0 (fail open, but loudly).
+# stderr and recording the fault. Callers then exit 0 (fail open, but loudly);
+# what a gate refuses without jq it refuses before it asks this.
 # hook_jq_runs, not `command -v`: the latter finds the neutral jq FUNCTION and so
 # answers "present" when no jq binary is installed (AB#1054).
 hook_require_jq() {
@@ -146,8 +149,8 @@ hook_require_jq() {
   echo "         The default-branch guard is INERT for this session, and so is the" >&2
   echo "         tracked-edit gate outside projects that declare protected paths in" >&2
   echo "         .claude/gate.json (inside one it refuses every edit) — the default branch is NOT being" >&2
-  echo "         enforced. Install jq, or start the session from a shell whose PATH" >&2
-  echo "         includes it." >&2
+  echo "         enforced. The merge gate still refuses a command that may hold the governed" >&2
+  echo "         merge. Install jq, or start the session from a shell whose PATH includes it." >&2
   hook_log_raw_fault "$hook"
   return 1
 }
@@ -608,374 +611,649 @@ hook_current_branch() {
   git -C "$1" symbolic-ref --quiet --short HEAD 2>/dev/null
 }
 
-# --- runtime currency (AB#698 / REQ-710) -------------------------------------
+# --- the installed release (AB#1041 / REQ-1032) -------------------------------
 #
-# hook_runtime_currency <src> <int> — is the runtime projected from checkout
-# <src> into $HOME/.claude current against the default branch of repo <int>?
+# hook_runtime_currency <release dir> — does the runtime in $HOME/.claude match
+# the release declared for the machine? <release dir> is the installed copy the
+# caller belongs to, resolved: <store>/releases/<tag>.
 #
-#   0  current         1  stale         2  could not be determined
+#   0  matches         1  differs         2  could not be determined
 #
-# HOOK_CURRENCY_REASON says why (names <src> and what differs). This is the ONE
-# implementation of the judgment: the merge-to-main gate
+# HOOK_CURRENCY_REASON says why and names what differs; HOOK_CURRENCY_KIND is
+# matches, differs, undeclared (a 2: no release is declared) or undetermined.
+# This is the ONE implementation of the judgment: the merge-to-main gate
 # (gate-runtime-currency.sh) calls it, and the drain's resume preflight
-# (home/skills/drain/SKILL.md § 0) sources this file and calls it.
+# (home/skills/drain/SKILL.md § 0) sources this file and calls it. Its
+# comparison of a release with its manifest (hook_release_copy_problem) is also
+# the one scripts/install.sh verifies a release with, before it anchors the
+# manifest to the commit it fetched from origin.
 #
-# NOTHING FROM EITHER REPOSITORY IS EXECUTED. The hook runs outside the
-# sandbox, and in the same-clone topology the projection source is the very
-# working tree a sandboxed agent writes, so any script, hook, filter or
-# config-named command in it would be agent-controlled code running
-# unsandboxed (AB#698 review B1). Hence:
-#   * no install.sh: the projection set is DATA (home/hooks/projection.list,
-#     byte-equal to `install.sh --print-projection`, test-enforced), read as a
-#     git BLOB from <int>'s default branch — what the default branch projects;
-#   * the runtime links are checked here with readlink-style resolution
-#     (hook_abs_path), not by install.sh --check. The other --check invariants
-#     (rendered settings.json drift, secrets.env mode, core.hooksPath, jq, repo
-#     purity) are OUT of this judgment; the drain preflight still runs --check;
-#   * no `git status`: it can run fsmonitor, clean/smudge filters and
-#     attribute-driven drivers. Uncommitted content is found by listing the
-#     working tree with find(1) and hashing it with `hash-object --no-filters`,
-#     which also sees IGNORED files under projected paths (they are projected
-#     too) — only .DS_Store is exempt, as in install.sh's purity check;
-#   * every git call goes through _hook_git (below), which neutralises the
-#     config knobs that name commands for the subcommands used here.
+# It matches when ALL of this holds:
+#   * the store's `current` names <release dir>, a release the store holds;
+#   * that release is what its manifest records: every file's bytes and execute
+#     bit, every link's target, nothing missing, nothing added, all of it sealed
+#     read-only;
+#   * every link home/hooks/projection.list of that release names stands in
+#     ~/.claude, leads through the store's `current` and resolves into the
+#     release, and the forge directory holds no stray adapter.
+# Everything else, a comparison that cannot be completed included, is not a match.
 #
-# Current means ALL of:
-#   * for every projection.list entry, the object id at <src> HEAD equals the
-#     one at <int>'s LOCAL refs/remotes/origin/<default> (content hashes, so
-#     they compare across clones; a worktree shares its clone's refs);
-#   * <src>'s working tree equals its HEAD on those paths (no modified, missing,
-#     untracked or ignored file);
-#   * every runtime link the list names resolves into <src>, and the forge
-#     directory holds no stray adapter.
-# Nothing is fetched: the judgment is offline and only as fresh as that local
-# ref. It guards against ACCIDENTAL staleness, not an adversary — the local ref
-# can be moved (update-ref, a local fetch into refs/remotes/origin/*,
-# symbolic-ref, init.defaultBranch); queue.sh fetches before it lands, so the
-# real merge target stays correct either way.
+# NOTHING IS EXECUTED FROM THE RELEASE OR FROM ANY REPOSITORY, nothing is fetched
+# and nothing is written: the callers source this file from the installed copy,
+# and what is judged is read as data by find, readlink, jq and the sha256 tool.
+# No git runs in the comparison, so no git configuration is read. The functions
+# below use no here-document and no here-string either: bash 3.2 writes one to a
+# file in /tmp, and install.sh allows itself none (SR-43).
+#
+# What `install.sh --check` sees and this does not: whether origin publishes the
+# release and still names the same commit (a manifest rewritten together with its
+# files matches here), the rendered settings, the external-skills allowlist, who
+# may write the store, and a switch that a killed run left half done.
 HOOK_CURRENCY_REASON=""
-HOOK_DIRTY=""
-# The projection data and the harness marker, relative to a harness checkout.
-# The hook's own path is <checkout>/$HOOK_HARNESS_MARKER by construction.
+HOOK_CURRENCY_KIND=""
+HOOK_RELEASE=""
+HOOK_RELEASE_STORE=""
+HOOK_RELEASE_MANIFEST='.release.json'
+HOOK_RELEASE_SCHEMA='harness-release/v1'
+# The harness marker, relative to a harness checkout or a release: the gate's own
+# path is <release>/$HOOK_HARNESS_MARKER by construction.
 HOOK_HARNESS_MARKER='home/hooks/gate-runtime-currency.sh'
 HOOK_PROJECTION_REL='home/hooks/projection.list'
 HOOK_PROJECTION_HOOKS_DIR='home/hooks'
 # An emptied or truncated projection list must not read as "nothing differs".
 HOOK_PROJECTION_MIN=5
 
+# hook_release_name_ok <name> — a release name: a tag that is also a plain
+# directory name.
+hook_release_name_ok() {
+  case "$1" in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._+-]*|*.lock|*..*) return 1 ;;
+  esac
+  [ "${#1}" -le 128 ]
+}
+
+# hook_show_text <text> — a name this code did not write as it may stand in a
+# message: one line of printable ASCII, as install.sh's show_text prints it.
+hook_show_text() {
+  local LC_ALL=C
+  case "$1" in
+    *[!\ -~]*) printf '%s' "$1" | LC_ALL=C tr '\n\t' '  ' | LC_ALL=C tr -c '[:print:]' '?' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# hook_release_manifest_problem <dir> <tag> — print why <dir> is not release
+# <tag> by its manifest's shape, and return 1; nothing and 0 when the manifest
+# describes it. Exactly one JSON document is taken: `jq -e` alone passes an empty
+# file on jq 1.6. A file's "mode" (git's) is recorded for all files or for none.
+hook_release_manifest_problem() {
+  local m="$1/$HOOK_RELEASE_MANIFEST"
+  if [ -L "$m" ] || [ ! -f "$m" ]; then
+    echo "has no manifest ($HOOK_RELEASE_MANIFEST)"
+    return 1
+  fi
+  if ! jq -en --arg tag "$2" --arg schema "$HOOK_RELEASE_SCHEMA" \
+      '[inputs] | length == 1 and (.[0] |
+       type == "object" and .schema == $schema and .tag == $tag and (.commit | type == "string")
+       and (.tree | type == "string")
+       and (.files | type == "array") and (.files | length > 0)
+       and (.files | all(type == "object" and (.path | type == "string")
+                         and (.sha256 | type == "string") and (.blob | type == "string")))
+       and (.files | all(has("mode") | not) or all(.mode == "100644" or .mode == "100755"))
+       and ((.links // []) | type == "array")
+       and ((.links // []) | all(type == "object" and (.path | type == "string") and (.target | type == "string"))))' \
+      "$m" >/dev/null 2>&1; then
+    echo "has a manifest that does not describe release $2"
+    return 1
+  fi
+  return 0
+}
+
+# hook_link_target_problem <link path in the release> <target> — why a symlink in
+# a release could point outside it (SR-11), or nothing. Admitted: a relative
+# target whose leading '..' components climb no higher than the release root,
+# followed by no '..' at all. That shape stays inside the release however other
+# links inside it resolve (each obeys the same rule), where a '..' after a
+# component could climb out through a link to a shallower directory.
+hook_link_target_problem() {
+  local path="$1" target="$2" depth=0 c seen_name=0
+  local -a parts=()
+  case "$target" in
+    '') echo "has an empty target"; return 1 ;;
+    /*) echo "has an absolute target ($(hook_show_text "$target"))"; return 1 ;;
+  esac
+  IFS=/ read -r -a parts < <(printf '%s\n' "$path")
+  for c in ${parts[@]+"${parts[@]}"}; do
+    [ -z "$c" ] || depth=$((depth + 1))
+  done
+  depth=$((depth - 1))
+  parts=()
+  IFS=/ read -r -a parts < <(printf '%s\n' "$target")
+  for c in ${parts[@]+"${parts[@]}"}; do
+    case "$c" in
+      ''|.) ;;
+      ..)
+        if [ "$seen_name" -eq 1 ]; then echo "has a '..' after a name in its target ($(hook_show_text "$target"))"; return 1; fi
+        depth=$((depth - 1))
+        if [ "$depth" -lt 0 ]; then echo "points above the release ($(hook_show_text "$target"))"; return 1; fi
+        ;;
+      *) seen_name=1 ;;
+    esac
+  done
+  return 0
+}
+
+# hook_release_hasher — the sha256 tool, as an array in HOOK_RELEASE_HASHER
+# (sha256sum, else shasum); 1 when there is neither.
+HOOK_RELEASE_HASHER=()
+hook_release_hasher() {
+  [ "${#HOOK_RELEASE_HASHER[@]}" -eq 0 ] || return 0
+  if command -v sha256sum >/dev/null 2>&1; then
+    HOOK_RELEASE_HASHER=(sha256sum)
+  elif command -v shasum >/dev/null 2>&1; then
+    HOOK_RELEASE_HASHER=(shasum -a 256)
+  else
+    return 1
+  fi
+}
+
+# _hook_link_text <link> — its target, whole, into HOOK_LINK_TEXT: a newline it
+# ends in is part of it, and a command substitution alone would drop that. 1 when
+# it could not be read.
+HOOK_LINK_TEXT=""
+_hook_link_text() {
+  HOOK_LINK_TEXT="$(readlink -n "$1" 2>/dev/null && printf .)" || return 1
+  HOOK_LINK_TEXT="${HOOK_LINK_TEXT%.}"
+}
+
+# _hook_lines <text> — its lines, and nothing at all for an empty text.
+_hook_lines() { [ -z "$1" ] || printf '%s\n' "$1"; }
+
+# _hook_release_find <dir> <find expression...> — what it finds below <dir>, one
+# relative path per line, sorted. A newline in a name is printed as \001, so such
+# a name is one line and never one a manifest lists. Non-zero when find could not
+# look everywhere (the callers have pipefail on, and LC_ALL=C).
+_hook_release_find() {
+  local dir="$1"
+  shift
+  (cd "$dir" && find . -mindepth 1 "$@" -print0) 2>/dev/null \
+    | tr '\n\0' '\001\n' | sed 's|^\./||' | sort
+}
+
+# hook_release_exec_problem <dir> <paths> — print the first file under <dir>
+# whose execute bit is not what the release records, and return 1 (SR-32);
+# nothing and 0 when none differs. <paths> are the executable files (git mode
+# 100755), one per line. As install.sh exports them, an executable has all three
+# execute bits (0555) and any other file, the manifest included, has none (0444):
+# a hook without its bit exits 126, which Claude Code does not read as a refusal.
+# Then the first entry with any other permission changed (AB#1039): a file that is
+# not exactly 0444 or 0555, above all one you can write, or a directory not
+# everyone can read and search. 2 when the modes could not be read.
+# shellcheck disable=SC2030  # meant to stay in this subshell
+hook_release_exec_problem() (
+  export LC_ALL=C
+  set +e
+  set -o pipefail
+  want="$(_hook_lines "$2" | sort)" || { printf 'its execute bits could not be read'; exit 2; }
+  [ -n "$want" ] || [ -z "$2" ] || { printf 'its execute bits could not be read'; exit 2; }
+  # shellcheck disable=SC2015  # either assignment failing is the same refusal
+  all="$(_hook_release_find "$1" -type f -perm -111)" \
+    && any="$(_hook_release_find "$1" -type f \( -perm -100 -o -perm -010 -o -perm -001 \))" \
+    || { printf 'its execute bits could not be read'; exit 2; }
+  p="$(comm -23 <(_hook_lines "$want") <(_hook_lines "$all"))"
+  if [ -n "$p" ]; then
+    printf '%s is not executable, but the release has it executable' "$(hook_show_text "${p%%$'\n'*}")"
+    exit 1
+  fi
+  p="$(comm -13 <(_hook_lines "$want") <(_hook_lines "$any"))"
+  if [ -n "$p" ]; then
+    printf '%s is executable, but the release does not have it executable' "$(hook_show_text "${p%%$'\n'*}")"
+    exit 1
+  fi
+  # Compared as text too: comm says nothing when it could not run.
+  [ "$want" = "$all" ] && [ "$want" = "$any" ] || { printf 'its execute bits could not be read'; exit 2; }
+  p="$(cd "$1" && find . \( -type f ! -perm 444 ! -perm 555 \) -o \( -type d ! -perm -555 \) | sort)" \
+    || { printf 'its permissions could not be read'; exit 2; }
+  if [ -n "$p" ]; then
+    p="${p%%$'\n'*}" p="${p#./}"
+    # stat -c before stat -f: GNU's -f means something else and prints on stdout.
+    # %Mp holds the set-id and sticky bits, which %Lp leaves out.
+    m="$(stat -c '%a' "$1/$p" 2>/dev/null || stat -f '%Mp%Lp' "$1/$p" 2>/dev/null)"
+    [ -z "$m" ] || m="$(printf '%o' "$((8#$m))")"
+    printf '%s has mode %s, not the one a release is sealed with' "$(hook_show_text "$p")" "${m:-unknown}"
+    exit 1
+  fi
+  exit 0
+)
+
+# hook_release_copy_problem <dir> <tag> — is <dir> exactly what its manifest says
+# release <tag> is (SR-5, R5)? Every file is re-hashed (sha256) and every link
+# re-read; anything the manifest does not list — a file, a link, a directory, a
+# fifo — is refused, as is a link target that could leave the release (SR-11),
+# anything not owned by you or writable by group/others, and a directory you can
+# write (a release is sealed read-only, SR-20). Offline, and it writes nothing.
+# Prints the problem and returns 1 when the copy differs, 2 when that could not be
+# told; nothing and 0 when it matches. Execute bits are the caller's to compare
+# (hook_release_exec_problem): install.sh holds them against the commit's tree,
+# hook_runtime_currency against the manifest.
+# shellcheck disable=SC2030,SC2031  # meant to stay in this subshell
+hook_release_copy_problem() (
+  export LC_ALL=C
+  set +e
+  set -o pipefail
+  dir="$1" tag="$2" m="$1/$HOOK_RELEASE_MANIFEST" part=0
+  why="$(hook_release_manifest_problem "$dir" "$tag")" || { printf '%s\n' "$why"; exit 2; }
+  hook_release_hasher || { echo "cannot be re-hashed: neither sha256sum nor shasum is on PATH"; exit 2; }
+  uid="$(id -u)" && [ -n "$uid" ] || { echo "cannot be verified: your user id could not be read"; exit 2; }
+  p="$(cd "$dir" && find . \( ! -user "$uid" -o \( \( -perm -020 -o -perm -002 \) ! -type l \) \) -print 2>/dev/null)" || part=1
+  if [ -n "$p" ]; then
+    p="${p%%$'\n'*}"
+    echo "holds $(hook_show_text "${p#./}"), which is not yours, or which group or others can write"
+    exit 1
+  fi
+  if ! files="$(jq -r '.files[] | [.path, .sha256] | @tsv' "$m" 2>/dev/null)" \
+     || ! links="$(jq -r '(.links // [])[] | [.path, .target] | @tsv' "$m" 2>/dev/null)"; then
+    echo "has a manifest that cannot be read"
+    exit 2
+  fi
+  # shellcheck disable=SC2015  # any assignment failing is the same refusal
+  fpaths="$(_hook_lines "$files" | cut -f1)" && lpaths="$(_hook_lines "$links" | cut -f1)" \
+    && want_f="$({ printf '%s\n' "$fpaths"; printf '%s\n' "$HOOK_RELEASE_MANIFEST"; } | sort)" \
+    && want_l="$(_hook_lines "$lpaths" | sort)" \
+    && want_d="$({ printf '%s\n' "$fpaths"; _hook_lines "$lpaths"; } \
+         | awk '{ while (match($0, /\/[^\/]*$/)) { $0 = substr($0, 1, RSTART - 1); print } }' | sort -u)" \
+    || { echo "has a manifest that cannot be read"; exit 2; }
+  # What is there, by type, against what the manifest lists.
+  got_f="$(_hook_release_find "$dir" -type f)" || part=1
+  got_l="$(_hook_release_find "$dir" -type l)" || part=1
+  got_o="$(_hook_release_find "$dir" ! -type f ! -type l ! -type d)" || part=1
+  # Neither is ever empty: the manifest is itself a file of the release.
+  [ -n "$want_f" ] && [ -n "$got_f" ] || { echo "could not be read in full: its files could not be listed"; exit 2; }
+  if [ "$want_f" != "$got_f" ] || [ "$want_l" != "$got_l" ] || [ -n "$got_o" ]; then
+    # Where find could not look everywhere, what it did not find may well be there:
+    # only what it found and the manifest does not list (after comm's tab) differs.
+    seen='p'
+    [ "$part" -eq 0 ] || seen=$'/^\t/p'
+    # DEFERRED: AB#1134 (CR-16)
+    p="$(comm -3 <(_hook_lines "$want_f") <(_hook_lines "$got_f") | sed -n "$seen")" p="${p%%$'\n'*}"
+    [ -n "$p" ] || { p="$(comm -3 <(_hook_lines "$want_l") <(_hook_lines "$got_l") | sed -n "$seen")" p="${p%%$'\n'*}"; }
+    [ -n "$p" ] || p="${got_o%%$'\n'*}"
+    if [ -z "$p" ]; then
+      p="$(comm -23 <(printf '%s\n' "$want_f" "$want_l" | sort) <(printf '%s\n' "$got_f" "$got_l" | sort))" p="${p#$'\n'}"
+      echo "could not be read in full: not every directory could be searched, and $(hook_show_text "${p%%$'\n'*}") was not found"
+      exit 2
+    fi
+    case "$p" in
+      $'\t'*) echo "holds $(hook_show_text "${p#$'\t'}"), which its manifest does not list (or not as that type)" ;;
+      *) echo "is missing $(hook_show_text "$p"), which its manifest lists (or holds it as another type)" ;;
+    esac
+    exit 1
+  fi
+  # Directories: only the parents of what the manifest lists.
+  got_d="$(_hook_release_find "$dir" -type d)" || part=1
+  if [ "$want_d" != "$got_d" ]; then
+    p="$(comm -13 <(_hook_lines "$want_d") <(_hook_lines "$got_d"))"
+    [ -n "$p" ] || { echo "could not be read in full: its directories could not be listed"; exit 2; }
+    echo "holds the directory $(hook_show_text "${p%%$'\n'*}"), which its manifest does not account for"
+    exit 1
+  fi
+  # Sealed: no directory of a release may be written, by you either (SR-20).
+  p="$(cd "$dir" && find . -type d -perm -200 -print 2>/dev/null)" || part=1
+  if [ -n "$p" ]; then
+    p="${p%%$'\n'*}" p="${p#./}"
+    echo "holds the directory $(hook_show_text "${p:-.}") writable — a release is sealed read-only once exported"
+    exit 1
+  fi
+  # Content: the sha256 of every file.
+  # DEFERRED: AB#1134 (R23)
+  shas="$( (cd "$dir" && printf '%s\n' "$fpaths" | tr '\n' '\0' | xargs -0 "${HOOK_RELEASE_HASHER[@]}") 2>/dev/null \
+    | cut -c1-64)" || {
+      p="$(cd "$dir" && find . -type f ! -perm -400 -print 2>/dev/null)" p="${p%%$'\n'*}"
+      echo "could not be re-hashed${p:+: you cannot read $(hook_show_text "${p#./}")}"
+      exit 2
+    }
+  got="$(paste <(printf '%s\n' "$fpaths") <(printf '%s\n' "$shas"))"
+  if [ "$got" != "$files" ]; then
+    p="$(paste <(printf '%s\n' "$files") <(printf '%s\n' "$got") \
+         | awk -F'\t' '($1 "\t" $2) != ($3 "\t" $4) && !n++ { print $1 }')"
+    echo "has $(hook_show_text "${p:-a file}") whose content is not what its manifest records"
+    exit 1
+  fi
+  # Links: the recorded target, of a shape that stays inside the release.
+  while IFS=$'\t' read -r p want; do
+    [ -n "$p" ] || continue
+    _hook_link_text "$dir/$p" || { echo "has the link $(hook_show_text "$p"), which could not be read"; exit 2; }
+    got="$HOOK_LINK_TEXT"
+    if [ "$got" != "$want" ]; then
+      echo "has the link $(hook_show_text "$p") pointing to $(hook_show_text "$got"), not to $(hook_show_text "$want") as its manifest records"
+      exit 1
+    fi
+    if ! why="$(hook_link_target_problem "$p" "$got")"; then
+      echo "has the link $(hook_show_text "$p"), which $why"
+      exit 1
+    fi
+  done < <(_hook_lines "$links")
+  [ "$part" -eq 0 ] || { echo "could not be read in full"; exit 2; }
+  exit 0
+)
+
+# hook_declared_release <release dir> — which release does the store that
+# <release dir> lies in declare? Sets HOOK_RELEASE and HOOK_RELEASE_STORE and
+# returns 0; 1 when none is declared (the store's `current` is missing, or
+# <release dir> is no release's: the runtime still leads into a clone), 2 when
+# what it declares cannot be told or is not in the store. 1 and 2 set the reason
+# and the kind.
+hook_declared_release() {
+  local rel="$1" store name t
+  HOOK_RELEASE="" HOOK_RELEASE_STORE="" HOOK_CURRENCY_REASON=""
+  HOOK_CURRENCY_KIND=undeclared
+  store="${rel%/releases/*}" name="${rel##*/releases/}"
+  case "$rel" in
+    ?*/releases/*) ;;
+    *) name="" ;;
+  esac
+  if ! hook_release_name_ok "$name" || { [ ! -e "$store/current" ] && [ ! -L "$store/current" ] && [ -e "$rel/.git" ]; }; then
+    HOOK_CURRENCY_REASON="no release is declared for this machine: the runtime in effect is projected from $rel, which is no release in a release store"
+    return 1
+  fi
+  HOOK_RELEASE_STORE="$store"
+  if [ ! -e "$store/current" ] && [ ! -L "$store/current" ]; then
+    HOOK_CURRENCY_REASON="no release is declared for this machine: the release store $store has no \`current\`"
+    return 1
+  fi
+  HOOK_CURRENCY_KIND=undetermined
+  t=""
+  [ ! -L "$store/current" ] || ! _hook_link_text "$store/current" || t="$HOOK_LINK_TEXT"
+  case "$t" in releases/*) name="${t#releases/}" ;; *) name="" ;; esac
+  if ! hook_release_name_ok "$name"; then
+    HOOK_CURRENCY_REASON="which release is declared could not be determined: \`current\` in the release store $store is not a link to a release in it"
+    return 2
+  fi
+  if [ -L "$store/releases/$name" ] || [ ! -d "$store/releases/$name" ]; then
+    HOOK_CURRENCY_REASON="whether the runtime matches could not be determined: the release store $store declares release $name, which it does not hold"
+    return 2
+  fi
+  HOOK_RELEASE="$name"
+}
+
+# _hook_link_through <link> <target in the release> <store> <release dir> — is
+# <link> the link install.sh makes: a symlink whose text is
+# <the store, however it is spelled>/current/<target>, resolving into the release?
+_hook_link_through() {
+  local t
+  [ -L "$1" ] || return 1
+  _hook_link_text "$1" || return 1
+  t="$HOOK_LINK_TEXT"
+  case "$t" in /*"/current/$2") ;; *) return 1 ;; esac
+  [ "${t%"/current/$2"}" -ef "$3" ] && [ "$1" -ef "$4/$2" ]
+}
+
+# _hook_links_problem <store> <release dir> — print the links in ~/.claude that
+# the release's own projection list names and that do not lead into it, and return
+# 1; nothing and 0 when all do; 2, with the reason printed, when the list cannot
+# be used, or when none was found and a directory of theirs could not be listed.
+_hook_links_problem() {
+  local store="$1" rel="$2" claude="$HOME/.claude" list="$2/$HOOK_PROJECTION_REL"
+  local kind p link glob excl f name expected bad="" n=0 count=0 has_hooks=0 how whole judged unlisted=""
+  _hook_link_bad() {
+    n=$((n + 1))
+    [ "$n" -gt 5 ] || bad="$bad${bad:+, }$(hook_show_text "$1")"
+  }
+  _hook_link_judge() {  # <link under ~/.claude> <target>
+    _hook_link_through "$claude/$1" "$2" "$store" "$rel" && return 0
+    how=""
+    [ -e "$claude/$1" ] || [ -L "$claude/$1" ] || how=" (missing)"
+    _hook_link_bad "$1$how"
+  }
+  [ ! -L "$claude" ] || _hook_link_bad '~'"/.claude (a symlink itself)"
+  [ -f "$list" ] && [ -r "$list" ] || { printf 'it holds no readable %s' "$HOOK_PROJECTION_REL"; return 2; }
+  while IFS='|' read -r kind p link glob excl || [ -n "$kind" ]; do
+    case "$kind" in ''|'#'*) continue ;; esac
+    count=$((count + 1))
+    [ "$kind" != content ] || continue     # not linked; the release as a whole is compared
+    for f in "$p" "$link"; do
+      case "/$f/" in
+        //*|*/../*) printf '%s names an unusable path' "$HOOK_PROJECTION_REL"; return 2 ;;
+      esac
+    done
+    case "$kind" in
+      link)
+        [ "$p" != "$HOOK_PROJECTION_HOOKS_DIR" ] || has_hooks=1
+        _hook_link_judge "$link" "$p"
+        ;;
+      each)
+        [ ! -L "$claude/$link" ] || _hook_link_bad "$link (a symlink itself)"
+        expected=" " judged=0
+        for f in "$rel/$p"/*; do
+          [ ! -L "$f" ] || continue                          # a symlink is never projected
+          name="${f##*/}"
+          case " $excl " in *" $name "*) continue ;; esac
+          case "$glob" in
+            '*/') [ -d "$f" ] || continue ;;
+            *)
+              [ -f "$f" ] || continue
+              # shellcheck disable=SC2254  # the glob is the pattern, by design
+              case "$name" in $glob) ;; *) continue ;; esac
+              ;;
+          esac
+          expected="$expected$name " judged=$((judged + 1))
+          _hook_link_judge "$link/$name" "$p/$name"
+        done
+        # A file-glob projection must hold nothing else: a stray file there is
+        # an adapter the forge dispatcher would source.
+        [ "$glob" != '*/' ] || continue
+        # The empty record at the end says that find looked everywhere. A listing
+        # without the links judged just above is none either.
+        whole=0
+        while IFS= read -r -d '' f; do
+          [ -n "$f" ] || { whole=1; continue; }
+          name="${f##*/}"
+          case "$expected" in *" $name "*) judged=$((judged - 1)); continue ;; esac
+          _hook_link_bad "$link/$name (stray)"
+        done < <(find "$claude/$link/" -maxdepth 1 -name "$glob" -print0 2>/dev/null && printf '\0')
+        [ "$whole" -eq 1 ] && [ "$judged" -eq 0 ] || unlisted="$link"
+        ;;
+      *) printf '%s has an unknown entry kind' "$HOOK_PROJECTION_REL"; return 2 ;;
+    esac
+  done <"$list"
+  if [ "$count" -lt "$HOOK_PROJECTION_MIN" ] || [ "$has_hooks" -ne 1 ]; then
+    printf '%s lists %s entries (at least %s, including %s, are required)' \
+      "$HOOK_PROJECTION_REL" "$count" "$HOOK_PROJECTION_MIN" "$HOOK_PROJECTION_HOOKS_DIR"
+    return 2
+  fi
+  if [ "$n" -eq 0 ]; then
+    [ -n "$unlisted" ] || return 0
+    printf '%s/.claude/%s could not be listed' '~' "$unlisted"
+    return 2
+  fi
+  [ "$n" -le 5 ] || bad="$bad (+$((n - 5)) more)"
+  printf '%s' "$bad"
+  return 1
+}
+
+# shellcheck disable=SC2034  # HOOK_CURRENCY_REASON and _KIND are read by the callers
+hook_runtime_currency() {
+  local rel="${1:-}" store tag why execs rc=0 lrc=0 links problem=""
+  if [ -z "$rel" ] || [ -z "${HOME:-}" ]; then
+    HOOK_CURRENCY_KIND=undetermined
+    HOOK_CURRENCY_REASON="whether the runtime matches its declared release could not be determined: the installed release or HOME is unset"
+    return 2
+  fi
+  hook_declared_release "$rel" || return 2
+  store="$HOOK_RELEASE_STORE" tag="$HOOK_RELEASE"
+  if [ "$rel" != "$store/releases/$tag" ]; then
+    HOOK_CURRENCY_KIND=differs
+    HOOK_CURRENCY_REASON="the runtime does not match its declared release $tag: what runs here belongs to release ${rel##*/}"
+    return 1
+  fi
+
+  why="$(hook_release_copy_problem "$rel" "$tag")" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    # Its execute bits, as the manifest records them.
+    if ! execs="$(jq -r 'if (.files | all(has("mode"))) then .files[] | select(.mode == "100755") | .path
+                         else error("no modes") end' "$rel/$HOOK_RELEASE_MANIFEST" 2>/dev/null)"; then
+      rc=2 why="has a manifest that records no file modes (an earlier installer wrote it; a repair records them)"
+    else
+      why="$(hook_release_exec_problem "$rel" "$execs")" || rc=$?
+      [ "$rc" -eq 0 ] || why="does not have the file modes its manifest records: $why"
+    fi
+  fi
+  links="$(_hook_links_problem "$store" "$rel")" || lrc=$?
+  # A list that is not the release's own judges nothing; the copy's finding stands.
+  if [ "$rc" -eq 0 ] && [ "$lrc" -ne 0 ] && [ "$lrc" -ne 1 ]; then
+    rc=2 why="could not be compared with ~/.claude: $links"
+  fi
+  [ "$rc" -eq 0 ] || problem="the store's copy of $tag ${why:-could not be compared}"
+  [ "$lrc" -ne 1 ] || problem="$problem${problem:+; }links in ~/.claude that do not lead into it: $links"
+
+  # A rollout may have switched meanwhile: then this says nothing about either.
+  if ! _hook_link_text "$store/current" || [ "$HOOK_LINK_TEXT" != "releases/$tag" ]; then
+    rc=2 problem="the declared release changed while it was compared"
+  fi
+  case "$rc:$lrc" in
+    0:0)
+      HOOK_CURRENCY_KIND=matches
+      HOOK_CURRENCY_REASON="the installed runtime matches its declared release $tag"
+      return 0 ;;
+    0:1|1:*)
+      HOOK_CURRENCY_KIND=differs
+      HOOK_CURRENCY_REASON="the installed runtime differs from its declared release $tag: $problem"
+      return 1 ;;
+  esac
+  HOOK_CURRENCY_KIND=undetermined
+  HOOK_CURRENCY_REASON="whether the installed runtime matches its declared release $tag could not be determined: $problem"
+  return 2
+}
+
+# hook_newer_release <repo> <tag> — print the newest release tagged in <repo>,
+# when it is newer than release <tag>; nothing when there is none, or when <tag>
+# has no version to compare. Local tags only: nothing is fetched, so it says what
+# this clone has heard of, not what origin publishes. A release tag is
+# vX.Y.Z, plain numbers (scripts/next-version.sh makes no other); any other name
+# is not printed, and versions are compared as numbers.
+hook_newer_release() {
+  _hook_git -C "$1" for-each-ref --format='%(refname)' 'refs/tags/v*' 2>/dev/null \
+    | LC_ALL=C awk -v cur="$2" '
+        function ver(s, a,  i) {
+          if (s !~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) return 0
+          if (split(substr(s, 2), a, ".") != 3) return 0
+          for (i = 1; i <= 3; i++) if (length(a[i]) > 9 || a[i] ~ /^0./) return 0
+          return 1
+        }
+        function newer(a, b,  i) {
+          for (i = 1; i <= 3; i++) if (a[i] + 0 != b[i] + 0) return a[i] + 0 > b[i] + 0
+          return 0
+        }
+        BEGIN { known = ver(cur, best) }
+        known { t = $0; sub(/^refs\/tags\//, "", t)
+                if (ver(t, v) && newer(v, best)) { out = t; for (i = 1; i <= 3; i++) best[i] = v[i] } }
+        END { if (out != "") print out }'
+}
+
+# --- the repository being merged ----------------------------------------------
+
 # _hook_git — git with every command-naming knob the subcommands used by the
-# judgment could consult switched off, and the repo-redirecting environment
+# merge gate could consult switched off, and the repo-redirecting environment
 # dropped. Used for EVERY git call on a repository the hook does not own.
-# Inventory (AB#698 review M4) of what the judgment runs: rev-parse,
-# symbolic-ref, config --get, check-ref-format, cat-file -e / blob (never
-# --textconv / --filters), ls-tree, hash-object --no-filters. None of these
+# Inventory (AB#698 review M4) of what the gate runs: rev-parse, symbolic-ref,
+# config --get, check-ref-format, show-ref, for-each-ref, ls-tree. None of these
 # refreshes the index or diffs, so diff.external / textconv / filter drivers /
-# hooks are not reachable. fsmonitor and the untracked cache are disabled too,
+# hooks are not reachable.
+# Any of them that needs an object a PARTIAL CLONE lacks would fetch it, and the
+# repository's config names the command that does (remote.<name>.uploadpack,
+# core.sshCommand, a remote helper; a credential helper after them). So nothing
+# is fetched: GIT_NO_LAZY_FETCH stops it before a transport is chosen. A git that
+# does not know that variable tries, and these three keep it from a command:
+#   * GIT_ALLOW_PROTOCOL admits only the transport _HOOK_NO_TRANSPORT. A
+#     repository can name that one too (remote.<name>.vcs), and git then looks for
+#     the command remote-<it>: no alias, since a name with a newline is none, and no
+#     program, since no file name is that long. (protocol.allow=never would not do:
+#     a repository's protocol.<name>.allow overrides it);
+#   * help.autocorrect is off, or git would run the alias spelled most like it;
+#   * fetch.bundleURI is empty: what it names is downloaded before a transport is
+#     chosen, whatever is admitted, and the repository's credential.helper run.
+# The object is then missing, and the call fails. Tested with the installed git
+# made to ignore the variable, not with an old one.
+# fsmonitor and the untracked cache are disabled too,
 # the pager is off and hooksPath points nowhere — but those flags do NOT make an
 # index-touching command safe: clean/smudge FILTERS are named per attribute and
 # cannot be switched off this way (measured: a `git status` through this wrapper
 # still ran a planted filter.<x>.clean). Never add status/diff/add/checkout or
-# any other index-refreshing call to the judgment; the test "nothing from the
-# projection source is executed" goes red if one is.
+# any other index-refreshing call to the gate; the test "a hostile
+# harness-looking cwd is judged without running any of its code" goes red if one
+# is.
+printf -v _HOOK_NO_TRANSPORT '\n%0256d' 0
 _hook_git() {
   env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
     -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
     -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_EXTERNAL_DIFF \
-    git --no-pager -c core.fsmonitor=false -c core.untrackedCache=false \
+    GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL="$_HOOK_NO_TRANSPORT" \
+    git --no-pager -c help.autocorrect=0 -c fetch.bundleURI= \
+    -c core.fsmonitor=false -c core.untrackedCache=false \
     -c core.hooksPath=/dev/null -c diff.external= -c core.pager=cat "$@"
 }
 
 # hook_currency_branch <repo> — the repo's default-branch NAME, validated before
 # it is ever spliced into refs/remotes/origin/<name>: a name carrying ~ ^ : @{
 # or failing check-ref-format would let the ref text steer the comparison.
+# Where origin/HEAD does not say, init.defaultBranch is only a guess: `main` is
+# printed on a second line then. 1 when the name is no such name, when origin/HEAD
+# leads elsewhere, or when git could not tell (it says 1 for a ref or a key that is
+# not set, anything else for a failure). The target is read in full: --short
+# prints another name once a branch or tag called origin/<name> exists.
 hook_currency_branch() {
-  local d="$1" b
-  b="$(_hook_git -C "$d" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || b=""
-  b="${b#origin/}"
-  [ -n "$b" ] || b="$(_hook_git -C "$d" config --get init.defaultBranch 2>/dev/null)" || b=""
-  [ -n "$b" ] || b=main
+  local d="$1" b rc=0 guess=""
+  b="$(_hook_git -C "$d" symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null)" || rc=$?
+  [ "$rc" -le 1 ] || return 1
+  case "$b" in
+    refs/remotes/origin/*) b="${b#refs/remotes/origin/}" ;;
+    ?*) return 1 ;;
+    *)
+      b="$(_hook_git -C "$d" config --get init.defaultBranch 2>/dev/null)" || rc=$?
+      [ "$rc" -le 1 ] || return 1
+      [ "${b:=main}" = main ] || guess=$'\nmain' ;;
+  esac
   case "$b" in
     *'~'*|*'^'*|*':'*|*'@{'*|*' '*|*\\*|-*|*..*) return 1 ;;
   esac
   _hook_git check-ref-format --branch "$b" >/dev/null 2>&1 || return 1
-  printf '%s' "$b"
+  printf '%s%s' "$b" "$guess"
+}
+
+# _hook_marker_absent <repo> <full ref> — git says that <full ref>, or HEAD, holds
+# no harness marker: its tree was read and has none (whether the file's own blob is
+# there does not matter), or there is no such ref. The tree decides when it can be
+# read: on a disk that ignores letter case, git reads a branch checked out as MAIN
+# and lists none of that name. show-ref takes exactly this ref, and ls-tree its
+# object: given the name, ls-tree would go on to a tag or branch that shadows it.
+_hook_marker_absent() {
+  local oid out
+  if oid="$(_hook_git -C "$1" show-ref --verify --hash "$2" 2>/dev/null)"; then
+    out="$(_hook_git -C "$1" ls-tree --full-tree "$oid" -- "$HOOK_HARNESS_MARKER" 2>/dev/null)" && [ -z "$out" ]
+    return
+  fi
+  # A broken ref git only warns about, by name; that is not absent. Nor is HEAD.
+  [ "$2" != HEAD ] || return 1
+  out="$(_hook_git -C "$1" for-each-ref --format='%(refname)' "$2" 2>&1)" && [[ "$out" != *"$2"* ]]
 }
 
 # hook_is_harness <repo> — is <repo> a harness checkout? Keyed on the harness
 # MARKER (this gate's own file) on the DEFAULT BRANCH — never the working tree,
 # which the change being judged controls. HEAD is consulted only to WIDEN scope:
-# a harness clone whose default-branch ref is missing or unusable is still in
-# scope (and then refused as undeterminable), never silently skipped.
+# a harness clone whose default-branch ref is missing is still in scope. 1 only
+# when git has said that neither holds the marker (a ref that does not exist
+# holds none): where it could not tell, the repository counts as a harness, so
+# that its merge is judged.
 hook_is_harness() {
-  local d="$1" b
-  if b="$(hook_currency_branch "$d")" &&
-     _hook_git -C "$d" cat-file -e "refs/remotes/origin/$b:$HOOK_HARNESS_MARKER" 2>/dev/null; then
-    return 0
-  fi
-  _hook_git -C "$d" cat-file -e "HEAD:$HOOK_HARNESS_MARKER" 2>/dev/null
-}
-
-# _hook_excluded <base> <path> <space-separated names> — is <path> one of the
-# named top-level entries of <base> (or under one)?
-_hook_excluded() {
-  local base="$1" path="$2" x
-  local xs=()
-  read -r -a xs <<<"$3"
-  for x in ${xs[@]+"${xs[@]}"}; do
-    case "$path" in
-      "$base/$x"|"$base/$x/"*) return 0 ;;
-    esac
+  local d="$1" names b head
+  names="$(hook_currency_branch "$d")" || return 0
+  for b in $names; do          # no name git accepts holds a blank or a glob
+    _hook_marker_absent "$d" "refs/remotes/origin/$b" || return 0
   done
+  # The branch HEAD is on may have no commit yet. Detached: HEAD itself.
+  head="$(_hook_git -C "$d" symbolic-ref --quiet HEAD 2>/dev/null)" || head=HEAD
+  _hook_marker_absent "$d" "${head:-HEAD}" || return 0
   return 1
-}
-
-# _hook_ls_tree_except <repo> <tree-ish> <space-separated names> — the tree's
-# listing minus the named top-level entries. Content-addressed like a tree id,
-# so it compares across clones. Non-zero when the tree does not resolve or
-# lists nothing.
-_hook_ls_tree_except() {
-  local repo="$1" tree="$2" excl=" $3 " out l name kept=""
-  out="$(_hook_git -C "$repo" ls-tree "$tree" 2>/dev/null)" || return 1
-  while IFS= read -r l; do
-    [ -n "$l" ] || continue
-    name="${l#*	}"
-    case "$excl" in *" $name "*) continue ;; esac
-    kept="$kept$l
-"
-  done <<<"$out"
-  [ -n "$kept" ] || return 1
-  printf '%s' "$kept"
-}
-
-# _hook_link_ok <link> <target> — <link> is a symlink that resolves to <target>.
-_hook_link_ok() {
-  local link="$1" want got
-  [ -L "$link" ] || return 1
-  got="$(hook_abs_path "$link")" || return 1
-  want="$(hook_abs_path "$2")" || return 1
-  [ -e "$got" ] && [ "$got" = "$want" ]
-}
-
-# _hook_src_dirty <src> <path|excl>... — does <src>'s working tree differ from
-# its HEAD under these paths? 0 clean, 1 dirty (HOOK_DIRTY names up to three
-# paths), 2 undeterminable. Executes nothing from <src>: find(1) lists the
-# tree, `hash-object --no-filters` hashes it raw.
-_hook_src_dirty() {
-  local src="$1" spec p ex out line meta path mode oid f rel i got g
-  local tracked="" wt="" dirty="" n=0
-  local paths=() modes=() oids=() hp=() ho=()
-  shift
-  HOOK_DIRTY=""
-  for spec in "$@"; do
-    p="${spec%%|*}"; ex=""
-    case "$spec" in *'|'*) ex="${spec#*|}" ;; esac
-    out="$(_hook_git -C "$src" ls-tree -r HEAD -- "$p" 2>/dev/null)" || return 2
-    while IFS= read -r line; do
-      [ -n "$line" ] || continue
-      meta="${line%%	*}"; path="${line#*	}"
-      case "$path" in \"*) return 2 ;; esac   # a name git must quote: not judged
-      _hook_excluded "$p" "$path" "$ex" && continue
-      tracked="$tracked$path
-"
-      paths+=("$path"); modes+=("${meta%% *}"); oids+=("${meta##* }")
-    done <<<"$out"
-    while IFS= read -r -d '' f; do
-      rel="${f#"$src"/}"
-      case "$rel" in *'
-'*) return 2 ;; esac
-      case "${rel##*/}" in .DS_Store) continue ;; esac
-      _hook_excluded "$p" "$rel" "$ex" && continue
-      wt="$wt$rel
-"
-    done < <(find "$src/$p" \( -type f -o -type l \) -print0 2>/dev/null)
-  done
-
-  # Added (untracked OR ignored) and removed files.
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    dirty="$dirty${dirty:+ }$line"; n=$((n + 1))
-  done < <(LC_ALL=C comm -3 <(printf '%s' "$tracked" | LC_ALL=C sort) \
-                             <(printf '%s' "$wt" | LC_ALL=C sort) | tr -d '\t')
-
-  # Changed content or mode, for files present on both sides.
-  i=0
-  while [ "$i" -lt "${#paths[@]}" ]; do
-    f="$src/${paths[$i]}"; mode="${modes[$i]}"; oid="${oids[$i]}"
-    if [ -e "$f" ] || [ -L "$f" ]; then
-      case "$mode" in
-        120000)
-          got=""
-          if [ -L "$f" ]; then
-            got="$(printf '%s' "$(readlink "$f")" | _hook_git hash-object --no-filters --stdin 2>/dev/null)" || return 2
-          fi
-          [ "$got" = "$oid" ] || { dirty="$dirty${dirty:+ }${paths[$i]}"; n=$((n + 1)); }
-          ;;
-        100755|100644)
-          if [ -L "$f" ] || [ ! -f "$f" ]; then
-            dirty="$dirty${dirty:+ }${paths[$i]}"; n=$((n + 1))
-          elif { [ "$mode" = 100755 ] && [ ! -x "$f" ]; } || { [ "$mode" = 100644 ] && [ -x "$f" ]; }; then
-            dirty="$dirty${dirty:+ }${paths[$i]}"; n=$((n + 1))
-          else
-            hp+=("${paths[$i]}"); ho+=("$oid")
-          fi
-          ;;
-        *) return 2 ;;   # a submodule or other entry this check cannot judge
-      esac
-    fi
-    i=$((i + 1))
-  done
-  if [ "${#hp[@]}" -gt 0 ]; then
-    out="$(printf '%s\n' "${hp[@]}" | _hook_git -C "$src" hash-object --no-filters --stdin-paths 2>/dev/null)" || return 2
-    i=0
-    while IFS= read -r g; do
-      [ "$i" -lt "${#ho[@]}" ] || return 2
-      [ "$g" = "${ho[$i]}" ] || { dirty="$dirty${dirty:+ }${hp[$i]}"; n=$((n + 1)); }
-      i=$((i + 1))
-    done <<<"$out"
-    [ "$i" -eq "${#ho[@]}" ] || return 2
-  fi
-
-  [ "$n" -eq 0 ] && return 0
-  HOOK_DIRTY="$(printf '%s' "$dirty" | cut -d' ' -f1-3)"
-  [ "$n" -gt 3 ] && HOOK_DIRTY="$HOOK_DIRTY (+$((n - 3)) more)"
-  return 1
-}
-
-# shellcheck disable=SC2034  # HOOK_CURRENCY_REASON is read by the callers
-hook_runtime_currency() {
-  local src="$1" int="$2"
-  local claude top branch base list line kind p link glob excl a b want name
-  local count=0 has_hooks=0 differs="" linkbad="" problems="" expected out drc
-  local specs=()
-  HOOK_CURRENCY_REASON=""
-  local undet="runtime currency could not be determined:"
-
-  if [ -z "$src" ] || [ -z "$int" ] || [ -z "${HOME:-}" ]; then
-    HOOK_CURRENCY_REASON="$undet projection source, integrating repo or HOME is unset"
-    return 2
-  fi
-  top="$(_hook_git -C "$src" rev-parse --show-toplevel 2>/dev/null)" || top=""
-  if [ "$top" != "$src" ]; then
-    HOOK_CURRENCY_REASON="$undet projection source $src is not the top of a git checkout"
-    return 2
-  fi
-  if ! _hook_git -C "$src" rev-parse --verify --quiet 'HEAD^{commit}' >/dev/null 2>&1; then
-    HOOK_CURRENCY_REASON="$undet projection source $src has no resolvable HEAD"
-    return 2
-  fi
-  if ! branch="$(hook_currency_branch "$int")"; then
-    HOOK_CURRENCY_REASON="$undet $int names no usable default branch (origin/HEAD / init.defaultBranch is not a valid branch name)"
-    return 2
-  fi
-  base="refs/remotes/origin/$branch"
-  if ! _hook_git -C "$int" rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; then
-    HOOK_CURRENCY_REASON="$undet $int has no local origin/$branch to compare the projection source $src with"
-    return 2
-  fi
-  if ! list="$(_hook_git -C "$int" cat-file blob "$base:$HOOK_PROJECTION_REL" 2>/dev/null)"; then
-    HOOK_CURRENCY_REASON="$undet origin/$branch of $int carries no $HOOK_PROJECTION_REL"
-    return 2
-  fi
-
-  claude="$HOME/.claude"
-  [ -L "$claude" ] && linkbad="$claude is a symlink"
-
-  while IFS= read -r line; do
-    case "$line" in ''|'#'*) continue ;; esac
-    IFS='|' read -r kind p link glob excl <<<"$line"
-    case "$p" in
-      ''|/*|..|../*|*/..|*/../*|*:*)
-        HOOK_CURRENCY_REASON="$undet $HOOK_PROJECTION_REL names an unusable path '$p'"
-        return 2 ;;
-    esac
-    case "$kind" in
-      link|each|content) ;;
-      *) HOOK_CURRENCY_REASON="$undet $HOOK_PROJECTION_REL has an unknown entry kind '$kind'"
-         return 2 ;;
-    esac
-    count=$((count + 1))
-    [ "$kind" = link ] && [ "$p" = "$HOOK_PROJECTION_HOOKS_DIR" ] && has_hooks=1
-
-    # (1) content at the source's HEAD vs the default branch
-    if [ -z "$excl" ]; then
-      a="$(_hook_git -C "$src" rev-parse --verify --quiet "HEAD:$p" 2>/dev/null)" || a=""
-      b="$(_hook_git -C "$int" rev-parse --verify --quiet "$base:$p" 2>/dev/null)" || b=""
-    else
-      a="$(_hook_ls_tree_except "$src" "HEAD:$p" "$excl")" || a=""
-      b="$(_hook_ls_tree_except "$int" "$base:$p" "$excl")" || b=""
-    fi
-    if [ -z "$a" ] || [ -z "$b" ]; then
-      HOOK_CURRENCY_REASON="$undet '$p' does not resolve at both $src HEAD and $int origin/$branch"
-      return 2
-    fi
-    [ "$a" = "$b" ] || differs="$differs${differs:+, }$p"
-    specs+=("$p|$excl")
-
-    # (2) the runtime links
-    case "$kind" in
-      link)
-        _hook_link_ok "$claude/$link" "$src/$p" || linkbad="$linkbad${linkbad:+, }$link"
-        ;;
-      each)
-        out="$(_hook_git -C "$src" ls-tree "HEAD:$p" 2>/dev/null)" || {
-          HOOK_CURRENCY_REASON="$undet '$p' is not a directory at $src HEAD"
-          return 2
-        }
-        expected=" "
-        while IFS= read -r a; do
-          [ -n "$a" ] || continue
-          name="${a#*	}"
-          _hook_excluded "$p" "$p/$name" "$excl" && continue
-          case "$a" in 120000\ *) continue ;; esac          # a symlink is never projected
-          case "$glob" in
-            */) case "$a" in *" tree "*) ;; *) continue ;; esac
-                # shellcheck disable=SC2254  # the glob is the pattern, by design
-                case "$name" in ${glob%/}) ;; *) continue ;; esac ;;
-            *)  case "$a" in *" blob "*) ;; *) continue ;; esac
-                # shellcheck disable=SC2254
-                case "$name" in $glob) ;; *) continue ;; esac ;;
-          esac
-          expected="$expected$name "
-          _hook_link_ok "$claude/$link/$name" "$src/$p/$name" || linkbad="$linkbad${linkbad:+, }$link/$name"
-        done <<<"$out"
-        # A file-glob projection must hold nothing else: a stray file there is
-        # an adapter the forge dispatcher would source.
-        case "$glob" in
-          */) ;;
-          *)
-            while IFS= read -r -d '' a; do
-              name="${a##*/}"
-              case "$expected" in *" $name "*) continue ;; esac
-              linkbad="$linkbad${linkbad:+, }$link/$name (stray)"
-            done < <(find "$claude/$link" -maxdepth 1 -name "$glob" -print0 2>/dev/null)
-            ;;
-        esac
-        ;;
-    esac
-  done <<<"$list"
-
-  if [ "$count" -lt "$HOOK_PROJECTION_MIN" ] || [ "$has_hooks" -ne 1 ]; then
-    HOOK_CURRENCY_REASON="$undet $HOOK_PROJECTION_REL on origin/$branch of $int lists $count entries (at least $HOOK_PROJECTION_MIN, including $HOOK_PROJECTION_HOOKS_DIR, are required)"
-    return 2
-  fi
-
-  _hook_src_dirty "$src" "${specs[@]}"
-  drc=$?
-  if [ "$drc" -eq 2 ]; then
-    HOOK_CURRENCY_REASON="$undet the working tree of $src could not be compared with its HEAD"
-    return 2
-  fi
-
-  [ -n "$differs" ] && problems="differs from origin/$branch in: $differs"
-  [ "$drc" -eq 1 ] && problems="$problems${problems:+; }uncommitted or untracked changes to projected content: $HOOK_DIRTY"
-  [ -n "$linkbad" ] && problems="$problems${problems:+; }runtime links not projected from it: $linkbad"
-
-  if [ -n "$problems" ]; then
-    HOOK_CURRENCY_REASON="the runtime projected from $src is STALE against origin/$branch of $int — $problems"
-    return 1
-  fi
-  HOOK_CURRENCY_REASON="the runtime projected from $src is current against origin/$branch of $int"
-  return 0
 }
 
 # Longest field values written to the evidence log. A record has to be ONE

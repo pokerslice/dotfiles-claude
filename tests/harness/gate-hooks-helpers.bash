@@ -183,35 +183,23 @@ mkproject_741() {
   printf '{}\n' >"$1/.claude/requirements.json"
 }
 
-# --- AB#629 / AB#698: runtime-currency gate on the merge-to-main action ------
+# --- AB#629 / AB#698 / AB#1041: runtime-currency gate on the merge-to-main action ------
 #
-# REQ-710 — the runtime is judged at the checkout it is PROJECTED FROM, against
-#           the merged repo's LOCAL origin/<default>, offline, and no code from
-#           either repository ever runs.
+# REQ-1032 — the runtime is judged against the RELEASE declared for the machine,
+#           offline, and no code from the release or the merged repository runs.
 # REQ-711 — its bypass is an Operator-created, single-use, repo-bound, expiring,
 #           verifiably recorded file; the agent cannot create it.
 #
 # The fixtures build a minimal REAL harness (the hook, lib.sh, projection.list
 # and install.sh under test, copied from this tree), publish it to a bare
-# "origin", clone it as the projection source $SRC, and project $SRC into the
-# throwaway $HOME through its own install.sh's projection step. The hook is then
-# invoked through $HOME/.claude/hooks — the symlink Claude Code runs — so the
-# projection source is resolved exactly as it is in a session.
+# "origin" as release v1.0.0, clone it as $SRC, and roll that release out into
+# the throwaway $HOME with $SRC's own install.sh, as the Operator does. The hook
+# is then invoked through $HOME/.claude/hooks, the link Claude Code runs, so the
+# release it belongs to is resolved exactly as it is in a session: $REL, the
+# sealed copy in the store.
 #
-# WHICH LAYOUT, AND WHY (AB#1037). The judgment under test
-# (hook_runtime_currency, lib.sh) derives the projection source from the hook's
-# own resolved path and requires it to be the top of a git CHECKOUT. Since
-# REQ-1029/REQ-1045 the installer puts a published RELEASE into effect instead —
-# a tree exported WITHOUT .git under ~/.claude-harness/releases/<tag> — and a
-# plain `install.sh` only repairs that release, never installs the clone it runs
-# from. On a release-installed runtime the hook cannot determine its source at
-# all (open under AB#1037; home/hooks is out of this fixture's reach). These
-# suites test the judgment of a runtime projected from a checkout, so the
-# fixture lays that LEGACY link layout down directly: install.sh is sourced with
-# no arguments (its documented test affordance; LINK_ROOT then defaults to the
-# checkout it sits in) and only project_tree runs. No machine reaches this
-# layout through install.sh any more, and `install.sh --check` rightly fails on
-# it; the fixture's own control is the hook's judgment instead (below).
+# $SRC is where a merge is run FROM: nothing in it is in effect, and nothing it
+# holds or does changes what the runtime is (AB#1041 / REQ-1032).
 
 # Direct invocation of THIS tree's hook (no projection).
 currency_gate() {  # currency_gate <cwd> <command>
@@ -238,8 +226,8 @@ _pwn_script() {  # _pwn_script <path>
   chmod +x "$1"
 }
 
-# Sets UP (bare origin) and SRC (the projection source, projected into $HOME in
-# the legacy checkout layout: WHICH LAYOUT, above).
+# Sets UP (bare origin), SRC (a clone of it) and REL (the installed release,
+# rolled out into $HOME).
 _harness_fixture() {
   local seed="$WORK/seed"
   mkdir -p "$seed/home/hooks" "$seed/home/agents" "$seed/home/skills/s1" \
@@ -273,18 +261,35 @@ _harness_fixture() {
   git clone -q --bare "$seed" "$UP"
   SRC="$WORK/src"
   _clone "$UP" "$SRC"
-  # The legacy checkout layout (WHICH LAYOUT, above), never a plain install.
-  # RUN_WORK stands in for the work directory main makes in the store (AB#1056).
-  mkdir -p "$WORK/run-work"
-  ( cd / && bash -c 'f="$1" w="$2"; set --; . "$f"; RUN_WORK="$w"; project_tree' _ "$SRC/scripts/install.sh" "$WORK/run-work" ) \
-    >"$WORK/install.out" 2>&1 || { cat "$WORK/install.out"; return 1; }
-  # The control `install.sh --check` used to be: the runtime just laid down is
-  # judged current from $SRC by this tree's own (read-only) judgment, so a
-  # fixture that projected nothing, or the wrong thing, fails here rather than
-  # as a misleading verdict inside the test.
-  bash -c '. "$1/lib.sh"; hook_runtime_currency "$2" "$2"; rc=$?; printf "%s\n" "$HOOK_CURRENCY_REASON"; exit $rc' \
-    _ "$HOOKS" "$SRC" >"$WORK/check.out" 2>&1 \
+  git -C "$SRC" tag v1.0.0
+  git -C "$SRC" push -q origin v1.0.0
+  _roll_out v1.0.0
+}
+
+# The Operator rolls out release <tag> of $UP, from $SRC. Sets REL.
+_roll_out() {
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$UP"
+  bash "$SRC/scripts/install.sh" --no-mcp --release "$1" >"$WORK/install.out" 2>&1 \
+    || { cat "$WORK/install.out"; return 1; }
+  REL="$HOME/.claude-harness/releases/$1"
+  # The fixture's control: a rollout that put nothing, or the wrong thing, into
+  # effect fails here rather than as a misleading verdict inside the test.
+  bash -c '. "$1/home/hooks/lib.sh"; hook_runtime_currency "$1"; rc=$?; printf "%s\n" "$HOOK_CURRENCY_REASON"; exit $rc' \
+    _ "$REL" >"$WORK/check.out" 2>&1 \
     || { cat "$WORK/install.out" "$WORK/check.out"; return 1; }
+}
+
+# Change one file of the installed release behind the installer's back, and undo
+# it: the runtime then differs from its declared release, and matches it again.
+_runtime_differs() {
+  chmod u+w "$REL/home/agents/a.md"
+  printf 'local hack\n' >>"$REL/home/agents/a.md"
+  chmod u-w "$REL/home/agents/a.md"
+}
+_runtime_restored() {
+  chmod u+w "$REL/home/agents/a.md"
+  printf 'agent v1\n' >"$REL/home/agents/a.md"
+  chmod u-w "$REL/home/agents/a.md"
 }
 
 # Publish a commit to the origin from a scratch clone: <path> <content|--delete>.
@@ -334,7 +339,7 @@ OVR() { printf '%s' "$HOME/.claude/gate-override.json"; }
 # home/settings.base.json sets no `timeout` on these hooks, so a hook that
 # stalls long enough to be killed there -- letting the command through -- must
 # fail its test here: the guard sits below 60 s. It is still about ten times
-# the slowest real run on these inputs (3-4 s of wall time for the REQ-710
+# the slowest real run on these inputs (3-4 s of wall time for the merge gate's
 # dense test beside 12 CPU burners), so a loaded host does not trip it. What
 # stays unseen is a stall SHORTER than 45 s, in practice a hook's git or jq
 # child waiting on a lock; no fixture here makes one wait.
@@ -507,7 +512,7 @@ _cpu_run() {
   IFS=$'\n' read -d '' -r -a lines <<<"$output" || true
 }
 
-# The REQ-710 timing tests measure under EVERY bash the hook may run under:
+# The merge gate's timing tests measure under EVERY bash the hook may run under:
 # macOS /bin/bash 3.2 (where array indexing and appends walk from the head) and
 # the PATH bash.
 # _timed_hook <bash> <json-file> — runs the projected currency hook under

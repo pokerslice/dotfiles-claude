@@ -1,14 +1,12 @@
 #!/usr/bin/env bats
-# @verifies REQ-710
-#
-# REQ-710 — no governed merge while the runtime, judged at its projection
-#           source, does not match the default branch: the cost bounds
+# The merge gate's cost bounds: what it costs to answer, whatever the command it
+# is given. They prove no scenario of a requirement (the gate's is REQ-1032).
 #
 # Fixture-level coverage of the Phase 3 governance hooks. Each case is a piece
 # of hook-contract JSON on stdin and an exit code out: 0 allows the tool call,
 # 2 denies it with the reason on stderr.
 #
-# The REQ-710 tests that assert the hook answers within a bound, split out of
+# The tests that assert the hook answers within a bound, split out of
 # gate-hooks-req-710.bats (AB#793). The bound is on the hook's CPU time (AB#881):
 # CPU time is the hook's own work, which a loaded host does not change, so this
 # file runs in the bar's --jobs pool beside the other gate-hooks files. A hook
@@ -22,9 +20,9 @@
 load gate-hooks-helpers
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a command just under 16 KB dense in short words is judged within a bound under every bash" {
+@test "hardening (supporting, proves no scenario): a command just under 16 KB dense in short words is judged within a bound under every bash" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"           # a stale source
+  _runtime_differs
   [ -x /bin/bash ] || echo "# /bin/bash absent: measuring under PATH bash only" >&3
   # One token per byte (`a;a;…`), right at the cap: the densest input the hook
   # still has to judge rather than refuse outright.
@@ -44,9 +42,9 @@ load gate-hooks-helpers
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a command over 16 KB that mentions queue is refused by the cap within a bound under every bash" {
+@test "hardening (supporting, proves no scenario): a command over 16 KB that mentions queue is refused by the cap within a bound under every bash" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   [ -x /bin/bash ] || echo "# /bin/bash absent: measuring under PATH bash only" >&3
   _dense_json 20000 "$QSPLIT" "$SRC"
   local b n=0
@@ -63,7 +61,7 @@ load gate-hooks-helpers
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a 1 MB command without queue passes quickly under every bash" {
+@test "hardening (supporting, proves no scenario): a 1 MB command without queue passes quickly under every bash" {
   _harness_fixture
   [ -x /bin/bash ] || echo "# /bin/bash absent: measuring under PATH bash only" >&3
   _dense_json 1000000 '; echo done' "$SRC"

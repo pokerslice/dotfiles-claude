@@ -468,6 +468,7 @@ load '../lib/req-1034'
 
 @test "hardening (supporting, proves no scenario): record.sh and the skill keep no deferral to the item that does not close them - the follow-up Story's is named" {
   if grep -rn 'DEFERRED: AB#1055' "$RECORD_SH" "${REPO_ROOT}/home/skills/onboard-project/SKILL.md" "${REPO_ROOT}/docs/governance-profile.md"; then false; fi
-  [ "$(grep -c 'DEFERRED: AB#1084' "$RECORD_SH")" -ge 9 ]
+  [ "$(grep -c 'DEFERRED: AB#1084' "$RECORD_SH")" -ge 7 ]
+  ! grep -qE 'DEFERRED: AB#1084 \([^)]*(CR-32|R38)[ ,)]' "$RECORD_SH" || return 1
   grep -q 'DEFERRED: AB#1084' "${REPO_ROOT}/home/skills/onboard-project/SKILL.md"
 }

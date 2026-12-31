@@ -5,7 +5,8 @@
 #
 #   bash scripts/feedback/bridge.sh     # import open intake issues
 #
-# With BOARD_DRY_RUN set (to anything but 0, in the environment or board.env) it
+# With BOARD_DRY_RUN set (to anything but 0, in the environment or board.env; a 0
+# in the environment does not lift a dry run the board.env asks for) it
 # says what it would import and creates nothing (exit 1) — on a board whose
 # list_items reads the real board in that mode (mock; azuredevops with a
 # credential, by the adapter's code; not exercised live: AB#817). The github board adapter answers list_items with a stub in its
@@ -42,15 +43,22 @@
 #     and process profile apply. An explicit BOARD_CONFIG overrides that as it
 #     does for every caller; it must be an absolute path (a relative one would
 #     resolve against the harness checkout, not the caller's directory, so it is
-#     refused, exit 3). A github board that IS the intake repository is
-#     refused: the bridge would file its own items on the public intake.
+#     refused, exit 3). BOARD_CONFIG is the ONE variable that chooses the board:
+#     every other board coordinate the calling shell exports for a board of its
+#     own is cleared first (_br_clear_inherited, which also says what an
+#     inherited variable can still change), and the board that was resolved is
+#     named on stdout before it is read. A github board that IS the intake
+#     repository is refused: the bridge would file its own items on the public
+#     intake.
 #   - NEVER READY. Each item is the profile's story type, State New, with the
 #     one tag `intake` (the github board adapter has no Tags field and drops
 #     it: AB#816), never the readiness marker, so query_ready (and so /drain) cannot see
 #     it before a person has triaged it. A readiness marker that is empty, is
 #     not a plain [A-Za-z0-9_.-] name, or overlaps `intake` either way round,
 #     case-insensitively (Azure DevOps matches tags with CONTAINS, ignoring
-#     case), is refused.
+#     case), is refused. The markers a /drain started from the calling shell
+#     would use are checked too, although the board port does not get them
+#     (_br_add_caller_markers).
 #   - THE TEXT IS DATA. Issue titles and bodies, and every field a report
 #     carries, are written by anyone on the internet. Look-alike angle brackets
 #     are folded to ASCII, then the text is sanitized with the port's own rules
@@ -184,11 +192,73 @@ _BR_CREATED=""
 _br_usage() {
   echo "usage: bridge.sh            import the harness's open intake issues into the board as untriaged 'intake' items"
   echo "       with BOARD_DRY_RUN set (not 0): list what would be imported; create nothing (exit 1)."
+  echo "       A 0 in the environment does not lift a dry run that board.env asks for."
   echo "       On a github board a dry run cannot read what is already imported and fails (exit 3)."
+  echo "The board is the harness's own, or the one an absolute BOARD_CONFIG names. The board.env keys the calling"
+  echo "shell exports are ignored, except a BOARD_DRY_RUN other than 0 and an AZDO_DISABLE_AAD of exactly 1;"
+  echo "an exported AZDO_READY_TAG is only checked: one that would make an intake item ready is refused (exit 3)."
   echo "The intake is pinned by the harness (scripts/feedback/github-issues.sh); there is no option to name another."
 }
 
 _br_lower() { printf '%s' "${1-}" | LC_ALL=C tr "$_BR_UPPER" "$_BR_LOWER"; }
+
+# _br_clear_inherited — remove from the environment what would make the board
+# port act on another board than the one its board.env names. load-config.sh
+# lets a variable that is already set win over the file for every key it
+# accepts, so a shell that coordinates its own board (an exported AZDO_ORG or
+# MOCK_BOARD_STATE) would otherwise move the import there (AB#832). Called only
+# in _br_board's subshell, before BOARD_CONFIG gets its default and before the
+# port is sourced. The keys come from load-config.sh itself, so a key it starts
+# to accept is cleared here without an edit. 1, and the port must not be
+# loaded, when that list cannot be read.
+#
+#   Kept, because the value asks the bridge to do less than it otherwise would,
+#   and clearing it would undo that (operator decisions, 2026-10-28 and
+#   2026-12-29):
+#     BOARD_DRY_RUN with any value but 0: the bridge does not write. An
+#       inherited 0 is cleared: it could only lift a dry run the board.env asks
+#       for. (An empty value counts as not set, here and in load-config.sh.)
+#     AZDO_DISABLE_AAD of exactly 1, the one value azuredevops.sh acts on: the
+#       caller's az login is not used, only a PAT, and without a PAT nothing is
+#       read or written. Any other inherited value is cleared, so the board.env
+#       decides.
+#   Cleared, but still checked: AZDO_READY_TAG, and the readyTag of a
+#     BOARD_PROFILE cleared below (_br_add_caller_markers).
+#   Every other key says which board, or how it is laid out (or, OPERATOR_ID,
+#     who claims an item, which the bridge never does), and is cleared whatever
+#     its value. That includes a shell that points at a mock board to practise:
+#     name that board with BOARD_CONFIG, or ask for a dry run.
+#   BOARD_PROFILE is no board.env key. It is cleared when BOARD_CONFIG is not
+#     set: the harness's board takes the harness's process profile. A caller
+#     that names a board with BOARD_CONFIG may name its profile too.
+#
+# DEFERRED: AB#1139 (stale-docs) — docs/feedback-port.md and docs/board-port.md do not describe these rules yet.
+#
+# Still inherited, none of it checked here: GH_HOST, which on a github board
+# selects the host gh talks to (board.env has no key for it; the board line on
+# stdout shows it), and what selects an identity or a route rather than a
+# board (AZURE_DEVOPS_EXT_PAT, GH_TOKEN, proxies, the configuration of az, gh
+# and curl).
+_br_clear_inherited() {
+  local keys k
+  [ -n "${BOARD_CONFIG:-}" ] || unset BOARD_PROFILE  # falsify:board-profile
+  keys="$("$BASH" "${FEEDBACK_HARNESS_ROOT}/scripts/boards/load-config.sh" --accepted-keys)" || keys=""
+  case "$keys" in
+    ''|*[!${_BR_UPPER}0123456789_\ ]*)
+      echo "ERROR: load-config.sh did not list the board.env keys it accepts, so the inherited ones cannot be cleared." >&2
+      return 1 ;;
+  esac
+  for k in $keys; do
+    # (`:`, not `=`: no port line reads as a board.env assignment, feedback-port.bats.)
+    case "${k}:${!k-}" in
+      BOARD_DRY_RUN:0) ;;  # falsify:dry-run-zero
+      BOARD_DRY_RUN:*) continue ;;
+      AZDO_DISABLE_AAD:1) continue ;;  # falsify:keep-no-aad
+    esac
+    unset -v "$k" || return 1  # falsify:board-env
+  done
+  return 0
+}
 
 # _br_board <op> [args...] — one board-port operation in a subshell that sources
 # the port from the harness checkout. The port and its adapter never share
@@ -198,11 +268,17 @@ _br_lower() { printf '%s' "${1-}" | LC_ALL=C tr "$_BR_UPPER" "$_BR_LOWER"; }
 # removed first — the list of lib.sh _fb_harness_git, plus
 # GIT_CEILING_DIRECTORIES and GIT_DISCOVERY_ACROSS_FILESYSTEM — and BOARD_CONFIG
 # defaults to the harness's own board.env, so discovery is not needed at all.
+# The board coordinates the calling shell exports are removed too
+# (_br_clear_inherited).
 #
 #   profile           a JSON object of what the bridge needs from the
 #                     configuration: the story type, the effective and the
-#                     profile readiness markers, BOARD_DRY_RUN as resolved, and
-#                     the board's platform and GitHub coordinates.
+#                     profile readiness markers, `dry` (0 when the resolved
+#                     BOARD_DRY_RUN is empty or exactly 0, else 1; judged here,
+#                     because the caller's $(...) strips trailing newlines),
+#                     the board's platform and GitHub coordinates, and `where`,
+#                     the coordinates that say which board it is: org/project,
+#                     [GH_HOST/]owner/repo, or the mock's state file.
 #   list_items <wit>  as the port.
 #   create_confirmed <key> <wit> <create_item args after the wit...>
 #                     create_item, then get_item on the id it printed. stdout:
@@ -212,6 +288,7 @@ _br_lower() { printf '%s' "${1-}" | LC_ALL=C tr "$_BR_UPPER" "$_BR_LOWER"; }
 _br_board() {
   (
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM  # falsify:git-env
+    _br_clear_inherited || exit 3
     # (`:=`, not `KEY=value`: no port line reads as a board.env assignment, feedback-port.bats.)
     # shellcheck disable=SC2030  # local to this subshell, on purpose
     : "${BOARD_CONFIG:=${FEEDBACK_HARNESS_ROOT}/board.env}"  # falsify:git-env
@@ -221,11 +298,19 @@ _br_board() {
     source "${FEEDBACK_HARNESS_ROOT}/scripts/boards/port.sh"
     case "${1:-}" in
       profile)
+        local where="" dry=1
+        case "${BOARD_DRY_RUN:-}" in ''|0) dry=0 ;; esac
+        case "${BOARD_PLATFORM:-}" in
+          azuredevops) where="${AZDO_ORG:-}/${AZDO_PROJECT:-}" ;;
+          github)      where="${GH_HOST:+${GH_HOST}/}${GITHUB_OWNER:-}/${GITHUB_REPO:-}" ;;
+          mock)        where="${MOCK_BOARD_STATE:-}" ;;
+        esac
         _fb_jq -nc --arg wit "${WIT_STORY:-}" --arg ready "${AZDO_READY_TAG:-${READY_TAG:-}}" \
-          --arg profile_ready "${READY_TAG:-}" --arg dry "${BOARD_DRY_RUN:-}" \
+          --arg profile_ready "${READY_TAG:-}" --arg dry "$dry" \
           --arg platform "${BOARD_PLATFORM:-}" --arg owner "${GITHUB_OWNER:-}" --arg repo "${GITHUB_REPO:-}" \
+          --arg where "$where" \
           '{wit: $wit, ready: $ready, profile_ready: $profile_ready, dry: $dry,
-            platform: $platform, owner: $owner, repo: $repo}' ;;
+            platform: $platform, owner: $owner, repo: $repo, where: $where}' ;;
       list_items)
         "$@" ;;
       create_confirmed)
@@ -528,6 +613,36 @@ _br_tags_ready() {
   return 1
 }
 
+# _br_add_caller_markers — add to _BR_MARKERS the readiness markers that a
+# /drain started from the calling shell would use and the board port did not see
+# (_br_clear_inherited), read the way the board port reads them there:
+#   - an exported AZDO_READY_TAG. Empty counts as not set, as in query_ready.
+#   - the readyTag of a BOARD_PROFILE, when BOARD_CONFIG is not set (when it is,
+#     the port loaded that profile and `profile_ready` holds its marker). jq
+#     parses the file; nothing in it is run. A file load-process.sh would
+#     refuse for its readyTag or its JSON, or that is no regular file, adds no
+#     marker: a drain with that profile stops before it queries. A relative path
+#     is tried against the caller's directory and against the harness checkout.
+# Limits: a drain started from another directory may resolve a relative
+# BOARD_PROFILE to a file not looked at here, and only the marker is checked,
+# as it is now, not what the shell or that file holds when a drain runs later.
+_br_add_caller_markers() {
+  local p tag
+  # The caller's values: _br_board clears its copies in its own subshell, on purpose.
+  # shellcheck disable=SC2031
+  if [ -n "${AZDO_READY_TAG:-}" ]; then _BR_MARKERS+=("$AZDO_READY_TAG"); fi  # falsify:ready-caller-tag
+  # shellcheck disable=SC2031
+  { [ -z "${BOARD_CONFIG:-}" ] && [ -n "${BOARD_PROFILE:-}" ]; } || return 0
+  # shellcheck disable=SC2031
+  for p in "$BOARD_PROFILE" "${PWD}/${BOARD_PROFILE}" "${FEEDBACK_HARNESS_ROOT}/${BOARD_PROFILE}"; do
+    case "$p" in /*) ;; *) continue ;; esac
+    [ -f "$p" ] || continue
+    _fb_jq -e '.readyTag' "$p" >/dev/null 2>&1 || continue
+    tag="$(_fb_jq -r '.readyTag' "$p" 2>/dev/null)" || tag=""  # an empty marker is refused
+    _BR_MARKERS+=("$tag")  # falsify:ready-caller-profile
+  done
+}
+
 # _br_issue_failed <n> <message> — record one issue that was not imported.
 _br_issue_failed() {
   echo "ERROR: ${2}; issue #${1} was NOT imported (the run goes on; a re-run retries it)." >&2
@@ -572,7 +687,7 @@ main() {
 
   # 2. The board: its configuration, and the guards that keep an intake item out
   # of the ready set and off the intake itself.
-  local prof wit ready profile_ready dry platform gh_owner gh_repo
+  local prof wit ready profile_ready dry platform gh_owner gh_repo where
   # The port runs from the harness checkout, so a relative BOARD_CONFIG would
   # name a file there, not in the caller's directory. (This reads the caller's
   # value: _br_board's default is set in its own subshell, on purpose.)
@@ -595,20 +710,30 @@ main() {
   platform="$(printf '%s\n' "$prof" | _fb_jq -j '.platform')" || ok=0
   gh_owner="$(printf '%s\n' "$prof" | _fb_jq -j '.owner')" || ok=0
   gh_repo="$(printf '%s\n' "$prof" | _fb_jq -j '.repo')" || ok=0
+  where="$(printf '%s\n' "$prof" | _fb_jq -j '.where')" || ok=0
   if [ "$ok" -ne 1 ]; then
     echo "ERROR: the board configuration could not be read; nothing was imported." >&2
     return 3
   fi
+  # Which board this run resolved, before the guards below and before that board
+  # is read: one sanitized line, anything credential-shaped redacted (_br_clean).
+  _BR_REDACTED="[]" _BR_TRUNC=false
+  _br_clean "$(sanitize_untrusted_text "${platform} ${where}")" 300 || _BR_CLEAN="(its coordinates could not be shown)"
+  echo "bridge: board: ${_BR_CLEAN}"
   case "$wit" in
     ''|*[[:cntrl:]]*)
       echo "ERROR: the process profile names no usable story type; nothing was imported." >&2
       return 3 ;;
   esac
   # DEFERRED: AB#819 — this guard runs only at import, and /drain has no exclusion of its own for intake items.
-  if _br_tags_ready "$ready" "$profile_ready"; then echo "ERROR: refused: the intake tag would make an item ready, or the readiness marker cannot be checked (effective '$(_fb_flatten "$ready")', profile '$(_fb_flatten "$profile_ready")'): a marker must be a non-empty [A-Za-z0-9_.-] name that neither contains nor is contained in '${_BR_TAGS}', compared case-insensitively; nothing was imported." >&2; return 3; fi  # falsify:ready-tag
+  _BR_MARKERS=("$ready" "$profile_ready")
+  _br_add_caller_markers
+  local m shell_markers=""
+  for m in "${_BR_MARKERS[@]:2}"; do shell_markers="${shell_markers}, calling shell '$(_fb_flatten "$m")'"; done
+  if _br_tags_ready "${_BR_MARKERS[@]}"; then echo "ERROR: refused: the intake tag would make an item ready, or the readiness marker cannot be checked (effective '$(_fb_flatten "$ready")', profile '$(_fb_flatten "$profile_ready")'${shell_markers}): a marker must be a non-empty [A-Za-z0-9_.-] name that neither contains nor is contained in '${_BR_TAGS}', compared case-insensitively; nothing was imported." >&2; return 3; fi  # falsify:ready-tag
   if [ "$platform" = "github" ] && [ "$(_br_lower "${gh_owner}/${gh_repo}")" = "$(_br_lower "$repo")" ]; then echo "ERROR: refused: the board is the GitHub repository github.com/${repo}, which is the public intake itself; the bridge would file its items on the intake. Nothing was imported." >&2; return 3; fi  # falsify:intake-board
-  local dry_run=0
-  case "$dry" in ''|0) ;; *) dry_run=1 ;; esac
+  local dry_run=1
+  [ "$dry" != "0" ] || dry_run=0
 
   # 3. What is already on the board. A read that failed, or that the adapter
   # answered in its no-write mode, is not an answer: fail closed.

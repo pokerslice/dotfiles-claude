@@ -402,3 +402,136 @@ JSON
   # Should report success for default-process.json
   grep -qE 'ok:.*default-process\.json' <<<"$output"
 }
+
+# -----------------------------------------------------------------------------
+# Optional Story state lists (AB#860)
+# -----------------------------------------------------------------------------
+
+# load_lists <bash> <profile> — what a CHILD of a shell that sourced
+# load-process.sh sees: the single in-progress state, then the three lists.
+load_lists() {
+  # shellcheck disable=SC2016  # the inner scripts expand their own variables
+  BOARD_PROFILE="$2" run "$1" -c 'source scripts/boards/load-process.sh && "$BASH" -c '\''printf "%s\n" \
+    "$STATE_STORY_IN_PROGRESS" "$STATES_STORY_OPEN_JSON" "$STATES_STORY_ACTIVE_JSON" "$STATES_STORY_REMOVED_JSON"'\'''
+}
+
+@test "REQ-425: a profile without the Story state lists loads as before; each list is its single state, or empty" {
+  cd "$REPO_ROOT" || exit 1
+  local p="${BATS_TEST_TMPDIR}/profile.json" sh
+  jq 'del(.states.storyOpen, .states.storyActive, .states.storyRemoved) | .states.storyInProgress = "In Development"' \
+    scripts/boards/default-process.json >"$p"
+  for sh in /bin/bash "$BASH"; do
+    load_lists "$sh" "$p"
+    echo "$sh: $output"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'In Development\n["New"]\n["In Development"]\n[]' ]
+  done
+  # Two single states sharing a name loaded before the lists existed, and still do.
+  jq '.states.storyDeployed = .states.storyInProgress' "$p" >"${p}.same"
+  load_lists "$BASH" "${p}.same"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-425: the Story state lists reach a child process whole, spaces and all; the claim state stays the single one" {
+  cd "$REPO_ROOT" || exit 1
+  local p="${BATS_TEST_TMPDIR}/profile.json" sh
+  jq '.states.storyOpen = ["Not started yet"] | .states.storyActive = ["In Review", "On  hold; $(x) *"]
+      | .states.storyRemoved = ["Will not do", "Cut"]' scripts/boards/default-process.json >"$p"
+  for sh in /bin/bash "$BASH"; do
+    load_lists "$sh" "$p"
+    echo "$sh: $output"
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "InDevelopment" ]
+    [ "${lines[1]}" = '["New","Not started yet"]' ]
+    [ "${lines[2]}" = '["In Review","InDevelopment","On  hold; $(x) *"]' ]
+    [ "${lines[3]}" = '["Cut","Will not do"]' ]
+  done
+}
+
+@test "REQ-425: load-process.sh refuses a Story state list that is not a list of non-blank names, naming the key" {
+  cd "$REPO_ROOT" || exit 1
+  local p="${BATS_TEST_TMPDIR}/profile.json" key bad
+  for key in storyOpen storyActive storyRemoved; do
+    for bad in '"Active"' 'null' '{"a": "Active"}' '[""]' '["Active", "  "]' '[7]' '[["Active"]]'; do
+      jq --arg k "$key" --argjson v "$bad" '.states[$k] = $v' scripts/boards/default-process.json >"$p"
+      load_lists "$BASH" "$p"
+      echo "$key = $bad -> $status: $output"
+      [ "$status" -ne 0 ]
+      [[ "$output" == *"ERROR: Board process profile is malformed: $p"*"states.${key} is not a list of non-blank state names"* ]] || return 1
+    done
+  done
+}
+
+@test "REQ-425: load-process.sh refuses a state that two Story roles give different meanings, naming both" {
+  cd "$REPO_ROOT" || exit 1
+  local p="${BATS_TEST_TMPDIR}/profile.json"
+  jq '.states.storyRemoved = ["Removed", "On Hold"] | .states.storyActive = ["On Hold"]' scripts/boards/default-process.json >"$p"
+  load_lists /bin/bash "$p"
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'the Story state "On Hold" is named as more than one kind: states.storyActive (in progress), states.storyRemoved (closed without delivery)'* ]] || return 1
+  # A list against a single state too.
+  jq '.states.storyReleased = "Resolved"' scripts/boards/default-process.json >"$p"
+  load_lists "$BASH" "$p"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'"Resolved" is named as more than one kind: states.storyActive (in progress), states.storyReleased (delivered)'* ]] || return 1
+}
+
+@test "REQ-425: the Story state lists change no claim: ready, claim and stale-claim use the single states only" {
+  cd "$REPO_ROOT" || exit 1
+  local t="$BATS_TEST_TMPDIR" ready other prog active tag
+  jq '.states.storyReady = "Ready" | .states.storyOpen = ["Triaged"] | .states.storyActive = ["In Review"]' \
+    scripts/boards/default-process.json >"${t}/profile.json"
+  printf 'BOARD_PLATFORM=mock\n' >"${t}/board.env"
+  export BOARD_PLATFORM=mock BOARD_CONFIG="${t}/board.env" BOARD_PROFILE="${t}/profile.json" \
+         MOCK_BOARD_STATE="${t}/mock.json" RUNNER_ID=runner-1
+  local port=scripts/boards/port.sh story
+  story="$(jq -r '.workItemTypes.story' "$BOARD_PROFILE")"
+  tag="$(jq -r '.readyTag' "$BOARD_PROFILE")"
+  # The lists are loaded, so the answers below are not for want of them.
+  load_lists "$BASH" "$BOARD_PROFILE"
+  [ "${lines[1]}" = '["Ready","Triaged"]' ]
+  [ "${lines[2]}" = '["In Review","InDevelopment"]' ]
+  ready="$(bash "$port" create_item "$story" "ready" --field "State=Ready")"
+  jq '.board.states += ["Triaged", "In Review"]' "$MOCK_BOARD_STATE" >"${t}/b" && mv "${t}/b" "$MOCK_BOARD_STATE"
+  other="$(bash "$port" create_item "$story" "listed open" --field "State=Triaged")"
+  prog="$(bash "$port" create_item "$story" "claimed" --field "State=InDevelopment")"
+  active="$(bash "$port" create_item "$story" "listed active" --field "State=In Review")"
+  # Every Story carries the readiness marker and was last changed long ago.
+  jq --arg tag "$tag" '.items[] |= (.tags = [$tag] | .changed = "2020-01-01T00:00:00Z")' \
+    "$MOCK_BOARD_STATE" >"${t}/b" && mv "${t}/b" "$MOCK_BOARD_STATE"
+  output="$(bash "$port" query_ready 2>/dev/null)"
+  echo "ready: $output"
+  [ "$output" = "$ready" ]
+  output="$(bash "$port" query_stale_claims 60 2>/dev/null)"
+  echo "stale: $output"
+  [ "$output" = "$prog" ]
+  [ "$output" != "$active" ]
+  run bash "$port" claim_item "$other" runner-1
+  [ "$status" -eq 1 ]
+  run bash "$port" claim_item "$ready" runner-1
+  echo "claim: $output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r --arg id "$ready" '.items[$id].state' "$MOCK_BOARD_STATE")" = "InDevelopment" ]
+  # No adapter reads the lists at all (mock.sh is the one exercised above).
+  run grep -lE 'STATES_STORY_(OPEN|ACTIVE|REMOVED)' scripts/boards/azuredevops.sh scripts/boards/github.sh \
+    scripts/boards/mock.sh
+  [ -z "$output" ]
+}
+
+@test "REQ-425: the refusal of a clashing state name prints no control, line-separator or bidirectional character raw" {
+  cd "$REPO_ROOT" || exit 1
+  local p="${BATS_TEST_TMPDIR}/profile.json" sh
+  # Every such character once, between ordinary text that is shown as it is.
+  jq '([10, 27, 127, 133, 155, 1564, 8206, 8207, 8232, 8233] + [range(8234; 8239)] + [range(8294; 8298)] | implode) as $bad
+      | .states.storyActive = ["Né" + $bad + "w \"x\""] | .states.storyRemoved = .states.storyActive' \
+    scripts/boards/default-process.json >"$p"
+  for sh in /bin/bash "$BASH"; do
+    load_lists "$sh" "$p"
+    echo "$sh: $status: $output" | cat -v
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'the Story state "Né\n\u001b\u007f\u0085\u009b\u061c\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069w \"x\"" is named as more than one kind: states.storyActive'* ]] || return 1
+    # What is printed is that text and the plain lines around it, nothing raw.
+    [ "$(jq -Rrs '[explode[] | select(. != 10 and (. < 32 or (. > 126 and . != 233)))] | length' <<<"$output")" -eq 0 ]
+  done
+}

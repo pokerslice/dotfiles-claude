@@ -39,8 +39,9 @@
 #     change date and the component are projected per platform below. An
 #     unknown platform has no projection and stops the run (65).
 #   * Feature and Epic progress count their Stories through hierarchy links,
-#     NOT through the component field: Stories filed before create_item stamped
-#     the component (AB#665) carry none and would otherwise vanish.
+#     never by asking the board for this component's Stories: those filed before
+#     create_item stamped the component (AB#665) carry none and would otherwise
+#     vanish.
 #   * SCOPE. On a board that stamps a component (azuredevops, or mock with
 #     AZDO_COMPONENT set) list_items is project-wide, so it answers other
 #     components' items too. Each item is judged by its OWN component field:
@@ -53,16 +54,22 @@
 #         so the page counts them in one note;
 #       - this component: kept.
 #     Dropped means: no Epic or Feature on the page, no batch-marker scan, not
-#     counted as an unparented Story. Progress counts are not scoped (above):
-#     every Story under a kept Epic or Feature counts, whatever its field. An
-#     unstamped Epic or Feature inherits nothing from its ancestors: one under
-#     another component's Epic is still kept (an unstamped Feature there is
-#     listed as without an Epic). One step of inheritance applies to Stories
-#     only: an unstamped Story whose Epic and Feature parents are ALL another
-#     component's is left to that component, out of the work outside the
-#     Epics and the delivery facts, and only counted
-#     (left_to_other_component). DEFERRED: AB#805 (see the rules in the
-#     assembly below).
+#     counted as an unparented Story, and not in the progress of a kept Epic or
+#     Feature above it. One rule scopes both views of a kept item: its progress
+#     counts and the delivery facts (parented_stories) hold the same Stories,
+#     those that do not name another component. How many were left out of a kept
+#     item's progress is recorded on it (other_component_stories, a count only),
+#     so the page never takes them for no Stories at all. It is null, not known,
+#     where the reads do not show every child: hier_all below is false, or a
+#     child is one list_items did not answer (another project's, or of a type
+#     not asked for). An unstamped Epic or Feature inherits nothing from its
+#     ancestors: one under another component's Epic is still kept (an unstamped
+#     Feature there is listed as without an Epic on the page). One step of
+#     inheritance applies to Stories only: an unstamped Story whose Epic and
+#     Feature parents are ALL another component's is left to that component, out
+#     of the work outside the Epics and the delivery facts, and only counted
+#     (left_to_other_component). DEFERRED: AB#805 (see the rules in the assembly
+#     below).
 #     On github the repository is the component, nothing is dropped, and
 #     `component_stamped` is null: the adapter itself answers only the
 #     configured repository's issues from a Project that holds several.
@@ -202,24 +209,37 @@ trap cleanup EXIT
 
 # --- board context: the port's own loaders, in a subshell, in the repo --------
 # NUL-separated: a board.env value may hold any byte but NUL.
+# What load-process.sh sets is always the profile's, so each such name is unset
+# first: one exported by the calling shell (another project's, say) must not pass
+# for the answer of a loader that does not set it. The board.env names stay: for
+# those the environment wins by contract (load-config.sh § Precedence), and the
+# port read below follows the same rule.
 fields=()
 # shellcheck disable=SC2016  # the inner script expands its OWN variables
 while IFS= read -r -d '' fv; do fields+=("$fv"); done < <(
   cd "$top" && bash -c '
+    unset WIT_EPIC WIT_FEATURE WIT_STORY FIELD_TARGET_COMPONENT_ID STATE_STORY_DEPLOYED STATE_STORY_RELEASED \
+      STATES_STORY_OPEN_JSON STATES_STORY_ACTIVE_JSON STATES_STORY_REMOVED_JSON
     . "$1/load-config.sh" >/dev/null 2>&1 || exit 0
     . "$1/load-process.sh" >/dev/null 2>&1 || exit 0
     printf "%s\0" "${BOARD_PLATFORM:-azuredevops}" "${WIT_EPIC:-}" "${WIT_FEATURE:-}" "${WIT_STORY:-}" \
       "${FIELD_TARGET_COMPONENT_ID:-}" "${STATE_STORY_DEPLOYED:-}" "${STATE_STORY_RELEASED:-}" \
       "${AZDO_ORG:-}" "${AZDO_PROJECT:-}" "${AZDO_COMPONENT:-}" "${GITHUB_OWNER:-}" "${GITHUB_REPO:-}" \
-      "${STATE_STORY_IN_PROGRESS:-}" "${STATE_STORY_READY:-}" OK' \
+      "${STATES_STORY_OPEN_JSON:-}" "${STATES_STORY_ACTIVE_JSON:-}" "${STATES_STORY_REMOVED_JSON:-}" OK' \
     _ "$boards_dir" </dev/null 2>/dev/null)
-if [ "${#fields[@]}" -ne 15 ] || [ "${fields[14]}" != OK ]; then
+if [ "${#fields[@]}" -ne 16 ] || [ "${fields[15]}" != OK ]; then
   die 65 "the board's configuration (board.env) or process profile could not be loaded through the port's loaders"
 fi
 platform="${fields[0]}" wit_epic="${fields[1]}" wit_feature="${fields[2]}" wit_story="${fields[3]}"
 comp_field="${fields[4]}" st_deployed="${fields[5]}" st_released="${fields[6]}"
 azdo_org="${fields[7]}" azdo_project="${fields[8]}" component="${fields[9]}"
-gh_owner="${fields[10]}" gh_repo="${fields[11]}" st_progress="${fields[12]}" st_ready="${fields[13]}"
+gh_owner="${fields[10]}" gh_repo="${fields[11]}"
+# The Story state lists are the loader's one-line JSON arrays.
+st_open="${fields[12]}" st_active="${fields[13]}" st_removed="${fields[14]}"
+for v in "$st_open" "$st_active" "$st_removed"; do
+  jq -en --argjson v "$v" '$v | type == "array"' >/dev/null 2>&1 \
+    || die 65 "the board port's load-process.sh names no Story state lists (an older board port?)"
+done
 [[ "$platform" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 65 "board.env names a BOARD_PLATFORM that is not an adapter name"
 for v in "$wit_epic" "$wit_feature" "$wit_story"; do
   [ -n "$v" ] || die 65 "the process profile names no Epic, Feature or Story type"
@@ -238,6 +258,10 @@ if [ "$platform" = mock ] || [ "$boards_dir/$platform.sh" -ef "$boards_dir/mock.
 #     mock         get_relations: {type:"Parent", id} on X means X is the
 #                  Parent of id.
 #     github       get_relations: {type:"Child", number} is a sub-issue.
+#   hier_all    whether that answer names EVERY child the board links there.
+#               false for github: the adapter leaves out sub-issues in other
+#               repositories and its answer does not show that it did, so this
+#               cannot be read from the data and is declared with the projection.
 #   item_jq     get_item -> {changed, state_changed, component}; $f is jq's,
 #               bound at the call. changed is the last change of any kind;
 #               state_changed the date the item entered its current state, where
@@ -250,6 +274,7 @@ case "$platform" in
     hier_op=get_item
     children_jq='(.relations // []) | if type == "array" then .[] else error("relations is not an array") end
       | select(.rel == "System.LinkTypes.Hierarchy-Forward") | (.url // "") | split("/") | last'
+    hier_all=true
     item_jq='{changed: (.fields["System.ChangedDate"] // null),
               state_changed: (.fields["Microsoft.VSTS.Common.StateChangeDate"] // null),
               component: (.fields[$f] // null)}'
@@ -259,12 +284,14 @@ case "$platform" in
   mock)
     hier_op=get_relations
     children_jq='.[]? | select(.type == "Parent") | .id'
+    hier_all=true
     item_jq='{changed: (.changed // null), state_changed: (.state_changed // null), component: (.fields[$f] // null)}'
     scoped=0; [ -z "$component" ] || scoped=1
     item_url_base="" ;;
   github)
     hier_op=get_relations
     children_jq='.[]? | select(.type == "Child") | .number'
+    hier_all=false
     # get_item answers state_changed (when the Delivery State value was last
     # set) and no change date, so every Story is scanned for markers; the
     # repository is the component, so none is read.
@@ -432,9 +459,11 @@ readonly -f die progress outcome fetch_all _es_list
   fetch_all "$work/pairs-1" "hierarchy and item reads"
 
   # Children, per parent, through the hierarchy (never the component field).
+  # whole: the answer names every child, each by an id that can be read.
   for p in $parents; do
     hf="$work/$hier_op/$p.json"; [ -s "$hf" ] || continue
-    jq -c --argjson p "$p" "{parent: \$p, children: [($children_jq) | tostring | select(test(\"^[0-9]{1,12}\$\")) | tonumber] | unique}" "$hf" \
+    jq -c --argjson p "$p" --argjson all "$hier_all" "[($children_jq) | tostring] as \$c | def an_id: test(\"^[0-9]{1,12}\$\");
+      {parent: \$p, children: [\$c[] | select(an_id) | tonumber] | unique, whole: (\$all and all(\$c[]; an_id))}" "$hf" \
       || die 65 "the relation set of $p could not be projected"
   done | jq -cs '.' >"$work/hierarchy.json" || die 65 "a relation set could not be projected"
 
@@ -690,7 +719,8 @@ jq -n \
   --argjson merged_trunc "$merged_trunc" --argjson open_trunc "$open_trunc" --argjson window "$window_days" \
   --arg branch "$branch" --arg sha "$sha" --argjson nbatches "$batches" \
   --arg epic "$wit_epic" --arg feature "$wit_feature" --arg story "$wit_story" \
-  --arg dep "$st_deployed" --arg rel "$st_released" --arg prog "$st_progress" --arg ready "$st_ready" \
+  --arg dep "$st_deployed" --arg rel "$st_released" \
+  --argjson active "$st_active" --argjson open_st "$st_open" --argjson removed "$st_removed" \
   --argjson dated "$([ -n "$item_jq" ] && echo true || echo false)" \
   --argjson agents "$(count home/agents 1 -name '*.md')" \
   --argjson hooks "$(count home/hooks 1 -name '*.sh')" \
@@ -724,14 +754,29 @@ jq -n \
     # Each parent s children, looked up once per parent rather than by a scan
     # of the whole hierarchy per call.
     (reduce $hier[] as $h ({}; .[$h.parent | tostring] += $h.children)) as $KIDS
+  | ($hier | map({key: (.parent | tostring), value: .whole}) | from_entries) as $WHOLE
   | def kids($p): ($KIDS[$p | tostring] // []);
     def state_of: if . == "" then "(no state)" else . end;
     def counts: map(.state | state_of) | group_by(.) | map({key: .[0], value: length}) | from_entries;
-    def stories_of($p): [kids($p)[] | ($I[tostring] // empty) | select(.type == $story)] | counts;
+    # Scoped as parented_stories is: a Story naming another component is in neither.
+    def stories_of($p): [kids($p)[] | ($I[tostring] // empty) | select(.type == $story) | select(foreign(.id) | not)] | counts;
+    # How many Stories under the items $all are left out of the progress of the
+    # items $shown among them: each once, a number only (no id, no title). $all
+    # also holds an Epic s Features that are another component s and so not on
+    # the page, or an Epic with only those would look like one with no Stories.
+    # null, not known, unless every child of every item in $all is one that
+    # list_items answered: of any other child, type and component are not known.
+    def children_known($p): $WHOLE[$p | tostring] == true and all(kids($p)[]; $I[tostring] != null);
+    def left_out($all; $shown):
+      def under: [.[] | kids(.)[] | ($I[tostring] // empty) | select(.type == $story) | .id] | unique;
+      if all($all[]; children_known(.))
+      then ($all | under) - ($shown | under | map(select(foreign(.) | not))) | length
+      else null end;
     # component_own: the item s field names THIS component (null on a board
     # that stamps none). Only then is its board title this component s to show.
     def own_flag($id): if $scoped == 0 then null else comp_of($id) == $component end;
-    def feat($f): $f + {component_stamped: stamp_flag($f.id), component_own: own_flag($f.id), stories: stories_of($f.id)};
+    def feat($f): $f + {component_stamped: stamp_flag($f.id), component_own: own_flag($f.id), stories: stories_of($f.id),
+                       other_component_stories: left_out([$f.id]; [$f.id])};
     # A Story s date field $k, to the second, or null when the board has none,
     # one of another shape, or one more than a day after this snapshot (the
     # batch-marker rule): only a dated Story can be placed in a window.
@@ -766,7 +811,7 @@ jq -n \
       | map({key: tostring, value: true}) | from_entries) as $UNDER_EPIC
   | # Where a parented Story delivers into, built from the SAME lists as the
     # page s Epics (epics[], with their kept Features) and Features with no Epic
-    # (features_without_epic), so a share row always names an item on the page.
+    # on the page (features_without_epic), so a share row always names an item on the page.
     # A Story under more than one of them (the board allows several parents) is
     # counted once: in an Epic before a Feature with no Epic, the lowest id first.
     # DEFERRED: AB#861 — linear-membership-scan: kids($e) is read twice per kept Epic, and non-Story children are grouped and kept in $TARGET.
@@ -821,19 +866,33 @@ jq -n \
             delivery_dates: $dated},
     forge: {platform: ($forge_platform | nn), repo_url: ($repo_url | nn), note: ($forge_note | nn),
             merged_window_days: $window, truncated: {merged: $merged_trunc, open: $open_trunc}},
+    # An EPIC s or FEATURE s finished states. A Story is never judged by these:
+    # a Resolved Epic is finished, a Resolved Story is built but not verified.
     done_states: ([$dep, $rel, "Closed", "Resolved", "Done"] | state_names),
-    # Delivered: the profile s Deployed and Released states; in progress: its
-    # InProgress state; open: its Ready state. Never typed here, so another
-    # profile s names hold. A state none of these name is not counted as open.
+    # A STORY s states, one list per count on the page. Delivered: the profile s
+    # Deployed and Released states; in progress: storyInProgress and every
+    # storyActive state; open: storyReady and every storyOpen state (the last two
+    # as load-process.sh joins them). A state none of the lists holds is counted
+    # apart, as one the profile does not name.
     delivered_states: ([$dep, $rel] | state_names),
-    # DEFERRED: AB#860 — single-in-progress-state: only the profile s storyInProgress state counts as in progress; another active state of a customised process does not.
-    in_progress_states: ([$prog] | state_names),
-    open_states: ([$ready] | state_names),
+    in_progress_states: ($active | state_names),
+    open_states: ($open_st | state_names),
+    # Closed, so neither outstanding nor delivered: every storyRemoved state, and
+    # Closed and Done, which finish an item on common processes, unless the
+    # profile gives them another meaning above. Only the storyRemoved ones are
+    # known to be closed WITHOUT DELIVERY (undelivered_states): what Closed and
+    # Done mean on a board whose profile does not say is not known.
+    closed_states: ($removed + (["Closed", "Done"] - ([$dep, $rel] + $active + $open_st)) | state_names),
+    undelivered_states: ($removed | state_names),
     default_branch: ($branch | nn), main_sha: ($sha | nn),
     inventory: {agents: $agents, hooks: $hooks, skills: $skills, test_suites: $suites},
+    # stories: the Epic s own, by state; other_component_stories: left out of the
+    # whole Epic, its Features included (left_out), null when not known.
     epics: [$items[] | select(.type == $epic) | select(kept) | . as $e
+      | [kids($e.id)[] | ($I[tostring] // empty) | select(.type == $feature)] as $fs
       | $e + {component_stamped: stamp_flag($e.id), component_own: own_flag($e.id), stories: stories_of($e.id),
-              features: [kids($e.id)[] | ($I[tostring] // empty) | select(.type == $feature) | select(kept) | feat(.)]}],
+              other_component_stories: left_out([$e.id, $fs[].id]; [$e.id, ($fs[] | select(kept) | .id)]),
+              features: [$fs[] | select(kept) | feat(.)]}],
     features_without_epic: [$items[] | select(.type == $feature) | select(kept)
       | select($UNDER_EPIC[.id | tostring] != true) | feat(.)],
     unparented_stories: ($outside | counts),
@@ -848,7 +907,7 @@ jq -n \
     # Every Story under a kept Epic or Feature that is not ANOTHER component s
     # (scoped like outside_stories: its own field decides), with where it
     # delivers into and its dates: the facts the delivery-share view is built
-    # from. (The progress counts are not scoped, see SCOPE above.)
+    # from. The progress counts (stories_of) hold the same Stories.
     parented_stories: [$items[] | select(.type == $story) | select(foreign(.id) | not)
       | $TARGET[.id | tostring] as $t | select($t != null)
       | {id, state: (.state | state_of)} + dates(.id) + $t] | sort_by(.id),

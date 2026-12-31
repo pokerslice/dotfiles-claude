@@ -66,6 +66,21 @@ if [ -z "$sections" ]; then
   exit 2
 fi
 
+# A name from the profile is shown as JSON with DEL, the C1 controls, the line
+# separators and the bidirectional controls escaped too (tojson escapes only the
+# C0 ones), so no verdict carries them to the terminal. The same rule as
+# load-process.sh.
+# shellcheck disable=SC2016  # jq source, not shell
+JQ_SHOWN='
+  def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
+            | map("0123456789abcdef"[.:(. + 1)]) | add;
+  def shown: tojson | explode
+    | map(if (. >= 127 and . <= 159) or . == 1564 or . == 8206 or . == 8207
+             or (. >= 8232 and . <= 8238) or (. >= 8294 and . <= 8297)
+          then "\\u" + hex4 else [.] | implode end) | add;'
+# shown <name> — the name as above, without the JSON quotes.
+shown() { jq -rn --arg n "$1" "$JQ_SHOWN"' $n | shown | .[1:-1]'; }
+
 fail=0
 
 for profile in "${profiles[@]}"; do
@@ -95,7 +110,7 @@ for profile in "${profiles[@]}"; do
     while IFS= read -r key; do
       [ -n "$key" ] || continue
       if ! jq -e --arg k "$key" '.properties | has($k)' "$SCHEMA" >/dev/null 2>&1; then
-        echo "FAIL: $profile names '$key', which the board-structure declaration does not define"
+        echo "FAIL: $profile names '$(shown "$key")', which the board-structure declaration does not define"
         perr=1
       fi
     done < <(jq -r 'keys[]' "$profile")
@@ -123,12 +138,35 @@ for profile in "${profiles[@]}"; do
         [ -n "$role" ] || continue
         if ! jq -e --arg s "$section" --arg r "$role" \
              '.properties[$s].properties | has($r)' "$SCHEMA" >/dev/null 2>&1; then
-          echo "FAIL: $profile names the unknown $section role '$role'"
+          echo "FAIL: $profile names the unknown $section role '$(shown "$role")'"
           perr=1
         fi
       done < <(jq -r --arg s "$section" '.[$s] | keys[]?' "$profile")
     fi
   done <<<"$sections"
+
+  # 3b. The roles the declaration types as a list of names, and the states its
+  #     x-storyKind annotations make exclude each other (AB#860): a state a list
+  #     names may not carry another kind through another role. The JSON Schema
+  #     engine of check 6 cannot express the second rule.
+  while IFS= read -r fault; do
+    [ -n "$fault" ] || continue
+    echo "FAIL: $profile $fault"
+    perr=1
+  done < <(jq -r --slurpfile schema "$SCHEMA" "$JQ_SHOWN"'
+    (.states | objects) as $s
+    | ($schema[0].properties.states.properties // {} | to_entries) as $roles
+    | [$roles[] | select(.value["$ref"] == "#/$defs/platformNameList") | .key | select(. as $k | $s | has($k))] as $lists
+    | [$lists[] | select($s[.] | type != "array" or any(.[]; type != "string" or (test("\\S") | not)))] as $bad
+    | if $bad != [] then $bad[] | "maps states.\(.) to something other than a list of non-blank platform names"
+      else
+        [ $roles[] | select(.value["x-storyKind"]) | . as $r | $s[$r.key] | (arrays | .[]), strings
+          | {name: ., role: $r.key, kind: $r.value["x-storyKind"]} ]
+        | group_by(.name)[]
+        | select((map(.kind) | unique | length) > 1 and any(.[]; .role | IN($lists[])))
+        | "names the Story state \(.[0].name | shown) as more than one kind: "
+          + (map("states.\(.role) (\(.kind))") | unique | join(", "))
+      end' "$profile" || echo "has Story state lists that could not be read")
 
   # 4. readyTag — the readiness marker is a scalar, not a section.
   if jq -e 'has("readyTag")' "$profile" >/dev/null 2>&1 &&
@@ -148,16 +186,16 @@ for profile in "${profiles[@]}"; do
   while IFS= read -r target; do
     [ -n "$target" ] || continue
     if ! printf '%s' "$declared" | jq -e --arg t "$target" 'has($t)' >/dev/null 2>&1; then
-      echo "FAIL: $profile maps several field roles onto '$target' without declaring the collapse"
-      echo "      roles: $(printf '%s' "$actual" | jq -r --arg t "$target" '.[$t] | join(", ")')"
+      echo "FAIL: $profile maps several field roles onto '$(shown "$target")' without declaring the collapse"
+      echo "      roles: $(printf '%s' "$actual" | jq -r --arg t "$target" "$JQ_SHOWN"' .[$t] | join(", ") | shown | .[1:-1]')"
       echo "      add them to fieldCollapse so the compromise is stated, not inferred"
       perr=1
     elif [ "$(printf '%s' "$declared" | jq -c --arg t "$target" '.[$t]')" \
          != "$(printf '%s' "$actual" | jq -c --arg t "$target" '.[$t]')" ]; then
-      echo "FAIL: $profile declares fieldCollapse['$target'] as"
-      echo "        $(printf '%s' "$declared" | jq -c --arg t "$target" '.[$t]')"
+      echo "FAIL: $profile declares fieldCollapse['$(shown "$target")'] as"
+      echo "        $(printf '%s' "$declared" | jq -r --arg t "$target" "$JQ_SHOWN"' .[$t] | shown')"
       echo "      but the mapping actually collapses"
-      echo "        $(printf '%s' "$actual" | jq -c --arg t "$target" '.[$t]')"
+      echo "        $(printf '%s' "$actual" | jq -r --arg t "$target" "$JQ_SHOWN"' .[$t] | shown')"
       perr=1
     fi
   done < <(printf '%s' "$actual" | jq -r 'keys[]?')
@@ -165,7 +203,7 @@ for profile in "${profiles[@]}"; do
   while IFS= read -r target; do
     [ -n "$target" ] || continue
     if ! printf '%s' "$actual" | jq -e --arg t "$target" 'has($t)' >/dev/null 2>&1; then
-      echo "FAIL: $profile declares a collapse onto '$target' that its field mapping does not make"
+      echo "FAIL: $profile declares a collapse onto '$(shown "$target")' that its field mapping does not make"
       perr=1
     fi
   done < <(printf '%s' "$declared" | jq -r 'keys[]?')
@@ -180,7 +218,8 @@ instance = json.load(open(sys.argv[2]))
 validator = jsonschema.Draft202012Validator(schema)
 errors = sorted(validator.iter_errors(instance), key=lambda e: list(e.absolute_path))
 for e in errors:
-    where = "/".join(str(p) for p in e.absolute_path) or "(root)"
+    # repr() escapes every control and format character, as it does in e.message.
+    where = "/".join(repr(str(p))[1:-1] for p in e.absolute_path) or "(root)"
     print(f"{where}: {e.message}")
 sys.exit(1 if errors else 0)
 PY

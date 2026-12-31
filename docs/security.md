@@ -154,10 +154,13 @@ in `home/hooks/`). Limits of what ships:
   their own parse faults (e.g. an unparseable `gate.json`), or if a hook is
   killed on timeout, the tool call proceeds (README § "What this gate does and
   does not stop"; header of `home/hooks/gate-tracked-edit.sh`). With `jq`
-  missing from `PATH`, `guard-default-branch.sh`, `gate-runtime-currency.sh`
+  missing from `PATH`, or one there that does not run, `guard-default-branch.sh`
   and `gate-forge-landing.sh` allow every call, with a warning and a `fault`
-  record (`hook_require_jq` in `home/hooks/lib.sh`). `gate-tracked-edit.sh` is
-  the exception since AB#986: without `jq` it **fails closed** for an edit in a
+  record (`hook_require_jq` in `home/hooks/lib.sh`). `gate-runtime-currency.sh`
+  does so too, except for a call that may hold the governed merge: that one it
+  **refuses**, by the raw text of the call and a mere mention included
+  ("Which merges the gate judges", below). `gate-tracked-edit.sh` is
+  the other exception, since AB#986: without `jq` it **fails closed** for an edit in a
   project whose `gate.json` declares protected paths, or cannot be shown without
   `jq` to declare none, and it still refuses an edit-tool write of the
   work-item marker or the override authorization; any other edit is allowed
@@ -357,7 +360,7 @@ one merge past the runtime-currency gate (`home/hooks/gate-runtime-currency.sh`)
 It is honoured only for that gate and the repository named in it, with a
 non-empty reason, an expiry at most 30 minutes ahead, and for exactly one simple
 `queue.sh integrate` command; it is consumed by the first integrate of any kind,
-honoured or not; an honoured bypass is written to the gate log and verified
+honoured or not (what leaves it is listed below); an honoured bypass is written to the gate log and verified
 there (refused if it cannot be), and it still asks the human to confirm the
 merge. Records of *refusals* are best-effort: the refusal stands either way.
 
@@ -378,7 +381,9 @@ What keeps the agent from minting it, and exactly how far each layer reaches:
 - **Sandboxed Bash** — the sandbox write allowlist below grants nothing under
   `~/.claude` except the gate log, so the OS refuses the write.
 - **Bash, by text** — the hook refuses any command containing `gate-override`
-  in any letter case, quotes removed (reads and searches included).
+  in any letter case, quotes removed (reads and searches included). Not without
+  a `jq` that runs: this scan is then skipped, and an authorization admits
+  nothing for as long as that lasts.
 
 **Residual.** The text scan does not see a name the shell or an interpreter
 *builds* at run time — brace expansion (`gate-o{verride,}`), a variable
@@ -420,10 +425,25 @@ command, from the repository directory", and no Operator authorization applies
 to that refusal. A mere *mention* (a search, a commit message) is refused the
 same way but never consumes a present authorization. A hook the harness kills
 on its timeout lets the command through, so the work is bounded before any
-tokenizing: one external pass lets through, untouched, any command whose text
-(quotes, backslashes and newlines removed) never spells `queue`; a command that
+tokenizing: any command whose text (quotes, backslashes and newlines removed, by
+one external pass) never spells `queue` is let through, untouched; a command that
 does and is over **16 KB** is refused ("split it"); below that cap every loop is
 linear on `/bin/bash` 3.2 and bash 5 alike, with a deadline that denies.
+Before any of that, a call whose raw JSON text may hold the merge — `queue.sh`
+followed by `integrate`, or by an expansion or glob in the next word, or with an
+`xargs`, each letter plain or as a JSON escape — is judged in a child of the hook,
+which the hook waits for no longer than the deadline and a few seconds; a `jq` or
+`git` that hangs, or a child that ends without a verdict, is a refusal. The
+deadline is 30 seconds, and the environment can only shorten it. What hung holds
+no output of the hook open and is killed, with what it had started where `pgrep`
+finds it. On such a call a text tool that fails or is missing is a refusal too,
+never "not the merge"; on any other call it lets the call through, the scan for
+the override file's name included. The hook reads its input and finds `lib.sh`
+with bash alone, so a `PATH` without `cat` or `dirname` changes nothing. When no
+`jq` runs, that raw text is all there is: every such call is refused, naming `jq`
+as the cause, and an Operator's authorization is neither honoured nor consumed
+(`_raw_may_integrate` and `_supervise` in the hook;
+`tests/requirements/req-1032.bats`).
 **Residual:** an integrate reached
 through a name the scan cannot see — a nested interpreter (`bash -c` text
 assembled at run time, `eval`), a shell function, an alias, a symlink not named
@@ -433,23 +453,90 @@ assembled at run time, `eval`), a shell function, an alias, a symlink not named
 pre-filter cannot see), `find -exec`/`-execdir`, `parallel` — is not detected at
 all, so it is not gated. `DEFERRED: AB#649`.
 
-The gate itself guards against **accidental** staleness, not an adversary: it
-judges the local `refs/remotes/origin/<default>` ref offline, and that ref (or
-`origin/HEAD`, or `init.defaultBranch`) can be moved by anyone who can write
-the repository. `queue.sh` fetches before it lands, so a moved ref fools the
-gate, not the merge.
+**What the runtime is judged against.** This holds for a merge of a **harness
+repository**: one that holds the gate's own file on its default branch, or in the
+commit checked out, and one of which git cannot tell (`hook_is_harness`). An object a
+partial clone lacks is not fetched, since the repository's configuration names the
+command that would: `GIT_NO_LAZY_FETCH` prevents it, and a git that does not know that
+variable is left no transport, alias or bundle address it could use (`_hook_git`;
+tested with the installed git made to ignore the variable, not with an old one). In any
+other repository the runtime is not compared: a bare integrate is confirmed by the
+Operator, like every one the gate allows, and the confirmation names no release.
+(Without a `jq` that runs, or with one that hangs, the call is refused whatever the
+repository.)
 
-**Every guarantee above presupposes that the projection source is not writable
-by the sandboxed agent** — its `home/hooks/` and the other projected link
-targets (`home/agents`, `home/skills`, `scripts/boards`, `scripts/forge`,
-`templates`, `home/CLAUDE.md`). That means the runtime is projected from a
-*separate* clone that the sandbox write-denies. In the same-clone topology —
-the runtime projected from the very checkout the session works in — sandboxed
-Bash can edit the hook code itself, and that code then runs **unsandboxed** as
-a hook; no check inside the hook can defend against its own replacement. The
+The runtime is judged against the release the Operator put into effect, the one
+`<store>/current` names. The gate finds the release it belongs to from its
+own resolved path, `<store>/releases/<tag>/home/hooks/`, and refuses unless that is
+the declared release, every file and link in it is what its manifest records (bytes,
+execute bits, link targets, nothing missing or added, all of it still read-only) and
+every link `install.sh` makes in `~/.claude` leads through `current` into it
+(`hook_runtime_currency` in `home/hooks/lib.sh`; the drain's preflight calls the same
+function, as a process step). What cannot be told is refused as well: a manifest that
+is missing, damaged, empty, unreadable or from an installer that recorded no file
+modes, a file or a directory of the release that cannot be read or searched, a
+directory of adapters in `~/.claude` that cannot be listed, a `current` that names a
+release the store does not hold, a comparison that is not done by the hook's deadline.
+So is a machine that declares no release. The default branch plays no part: a runtime
+older than it is the Operator's choice and merges. A newer release tag in the merged
+clone is named in the confirmation and changes nothing; the tags are local, so it says
+what that clone has fetched.
+
+An Operator's authorization is consumed before the runtime is judged. A judgment cut
+off by the deadline therefore spends it as well, and that refusal says so. An integrate
+leaves it only when it is refused before that point:
+- no `jq` runs, or it could not read the call;
+- `tr`, which the command is read with, failed;
+- the command names the authorization's file, or is over 16 KB;
+- the deadline or a hang came while the command was read, or while git was asked which
+  repository it is and whether it is a harness repository;
+
+or when the rename that consumes it fails or hangs. No message or record then calls it
+consumed. (What is no plain invocation leaves it too: a mere mention, a `bash -c` string,
+a verb from a variable, an integrate the gate does not detect.)
+
+A refusal names the installer to run. It names the store's own copy only while that
+copy, and the files it runs before it verifies anything (`home/hooks/lib.sh`,
+`home/hooks/jq-neutral.sh`), are what the manifest records; otherwise it says to use the
+installer of a fresh clone, because the changed one would run outside the sandbox.
+
+The comparison is offline, and it is not `install.sh --check`. What only `--check`
+sees:
+- whether the pinned origin still publishes the release, and still names the same
+  commit by its tag. A manifest rewritten together with the files it lists matches
+  itself, so the gate passes it;
+- the rendered `settings.json`, in which the gate itself is wired;
+- the external-skills allowlist, who can write the store's own directory, and a switch
+  that a killed run left half done.
+
+**The gate belongs to the release it judges.** The hook that runs is the installed
+copy, and it finds the function, the manifest and the list of links beside itself. So
+whoever can change the installed hook, or `~/.claude/settings.json`, decides the
+verdict: it catches a runtime that was changed by accident, half installed or never
+rolled out, not one changed by somebody who also changed the gate. What keeps a session
+from changing it, and what only detects that it was changed, is
+[Installed release](#installed-release-partially-implemented-ab1039): the edit tools
+and sandboxed Bash are denied, a command run outside the sandbox is not, and
+`install.sh --check` finds the change when somebody runs it.
+
+**A gate that cannot start refuses nothing.** `~/.claude/hooks` leads through the
+store's `current`. When `current` is gone or leads nowhere, or the hook has lost its
+execute bit, Claude Code cannot run the hook, and it does not read that as a refusal:
+the merge goes on to whatever `permissions.ask` says. No check inside the hook can
+close this. `install.sh --check` fails on such a machine, and the drain's preflight
+runs it before it claims anything (a skill step, not a gate). The gate's own refusal
+for a store without `current` works only for a hook that is reached by another way.
+
+**Every guarantee above presupposes that the installed release is not writable
+by the sandboxed agent**: the store's copy, and the links in `~/.claude` that lead
+into it. The rendered settings deny both, within the limits that section states. On a
+machine whose runtime still leads into a clone (nothing was ever rolled out), sandboxed
+Bash in that clone can edit the hook code itself, and that code then runs
+**unsandboxed** as a hook; no check inside the hook can defend against its own
+replacement. The gate refuses such a runtime only as long as it is not replaced. The
 effective sandbox write allowlist has also been observed to contain `"*"`
 (AB#719), which, where present, voids the sandbox layer this page relies on.
-`DEFERRED: AB#718` (render a source-write-deny for the projection source).
+`DEFERRED: AB#718` (a write deny for a clone the runtime is projected from).
 `DEFERRED: AB#719` (the `"*"` write grant).
 
 ---
@@ -684,8 +771,8 @@ machine-written records are in `~/.claude/gate-log.jsonl`:
 `gate-forge-landing.sh` writes an `ask` event (the prompt was raised — not the
 operator's answer) or, under `CLAUDE_GATE_OVERRIDE=1`, an `override` event (no
 prompt at all) for `land_proposal`; `gate-runtime-currency.sh` writes a `deny`
-or `override` event when `queue.sh integrate` is attempted against a stale
-runtime. None carries a runner-id field. A `permissions.ask` prompt such as
+or `override` event when `queue.sh integrate` is attempted while the
+runtime is not its declared release. None carries a runner-id field. A `permissions.ask` prompt such as
 `gh pr merge` is not logged by the harness.
 
 ---

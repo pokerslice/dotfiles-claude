@@ -177,7 +177,10 @@ trust it; re-verify a workflow with `az devops invoke --resource workitemtypesta
 source scripts/boards/port.sh
 create_item "<WIT display name>" "<title>" --field State=New
 update_item <id> --state <s> --field k=v
-link_items <from> <to> Parent|Related|Satisfies   # after both ends exist
+link_items <from> <to> Parent|Child|Related        # after both ends exist
+#   Story -> Requirement ("Satisfies"): azuredevops has no such link type and
+#   answers UNSUPPORTED (exit 2), so there: link_items <story> <req> Related.
+#   github and mock: link_items <story> <req> Satisfies.
 remove_tag <id> <tag>; unlink_items <from> <to> Parent|Related   # remove ONE tag / ONE link
 #   ANY non-zero exit = NOT removed; never proceed as if it were. 1: not there.
 #   On azuredevops/github, 2 = unsupported OR failed (a stale-revision refusal

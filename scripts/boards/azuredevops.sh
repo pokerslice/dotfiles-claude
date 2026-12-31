@@ -306,6 +306,7 @@ http_get() {
     fi
   else
     # AAD bearer token
+    # DEFERRED: AB#1138 — credential-in-argv, here and in every AAD branch below
     http_status="$(curl -s -w '%{http_code}' -o "$output_file" -H "$_AZDO_AUTH_HEADER" "$url")" || curl_rc=$?
   fi
 
@@ -461,9 +462,14 @@ record_verification() {
   # Set auth method to PAT (required per memory/azdo-mcp-auth-pat.md)
   export AZURE_DEVOPS_AUTH_METHOD=pat
 
-  # Find the requirement work item by ID
+  # Find the requirement work item by ID. A req_id with no number, or with more
+  # than one, names no single work item: recorded as an error, never requested.
   local req_work_item_id
-  req_work_item_id="$(echo "$req_id" | grep -oE '[0-9]+')"
+  req_work_item_id="$(echo "$req_id" | grep -oE '[0-9]+')" || req_work_item_id=""
+  if ! _require_numeric_id "$req_work_item_id" "record_verification (requirement id)"; then
+    ERROR_COUNT=$((ERROR_COUNT + 1))
+    return 0
+  fi
 
   # Find the RD child of this requirement
   # RDs are children of Requirements (System.Parent relationship)
@@ -505,6 +511,8 @@ record_verification() {
     | .url
     | split("/")[-1]
   ' | while read -r child_id; do
+    # Read back from the board, and it names the item the PATCH below goes to.
+    _require_numeric_id "$child_id" "record_verification (child link)" || continue
     # Check if this child is an RD
     local child_url="${azdo_base_url}/wit/workitems/${child_id}?api-version=${AZDO_API_VERSION}"
     local child_file
@@ -555,25 +563,25 @@ record_verification() {
     return 0
   fi
 
-  # Build JSON PATCH document for the RD update
-  local patch_doc='[
-    {"op": "add", "path": "/fields/System.State", "value": "'"$target_state"'"},
-    {"op": "add", "path": "/fields/'"$FIELD_RESULT"'", "value": "'"$result"'"},
-    {"op": "add", "path": "/fields/'"$FIELD_METHOD"'", "value": "'"$method"'"},
-    {"op": "add", "path": "/fields/'"$FIELD_DATE"'", "value": "'"$date"'"},
-    {"op": "add", "path": "/fields/'"$FIELD_VERSION"'", "value": "'"$version"'"},
-    {"op": "add", "path": "/fields/'"$FIELD_TARGET_COMPONENT_ID"'", "value": "'"$AZDO_COMPONENT"'"}
-  '
+  # Build JSON PATCH document for the RD update (values escaped, see _azdo_add_op)
+  local -a _ops=()
+  _ops+=("$(_azdo_add_op "/fields/System.State" "$target_state")")
+  _ops+=("$(_azdo_add_op "/fields/${FIELD_RESULT}" "$result")")
+  _ops+=("$(_azdo_add_op "/fields/${FIELD_METHOD}" "$method")")
+  _ops+=("$(_azdo_add_op "/fields/${FIELD_DATE}" "$date")")
+  _ops+=("$(_azdo_add_op "/fields/${FIELD_VERSION}" "$version")")
+  _ops+=("$(_azdo_add_op "/fields/${FIELD_TARGET_COMPONENT_ID}" "$AZDO_COMPONENT")")
 
   # Add pipeline evidence if provided
   if [ -n "$pipeline_url" ]; then
-    patch_doc+=',{"op": "add", "path": "/fields/'"$FIELD_PIPELINE_URL"'", "value": "'"$pipeline_url"'"}'
+    _ops+=("$(_azdo_add_op "/fields/${FIELD_PIPELINE_URL}" "$pipeline_url")")
   fi
   if [ -n "$pipeline_id" ]; then
-    patch_doc+=',{"op": "add", "path": "/fields/'"$FIELD_PIPELINE_ID"'", "value": "'"$pipeline_id"'"}'
+    _ops+=("$(_azdo_add_op "/fields/${FIELD_PIPELINE_ID}" "$pipeline_id")")
   fi
 
-  patch_doc+=']'
+  local patch_doc
+  patch_doc="$(_azdo_join_ops "${_ops[@]}")"
 
   # PATCH the RD work item
   local update_url="${azdo_base_url}/wit/workitems/${rd_id}?api-version=${AZDO_API_VERSION}"
@@ -625,13 +633,9 @@ record_verification() {
   if [ "$has_component_link" != "true" ]; then
     # Add the Related link to the component
     local component_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis/wit/workitems/${AZDO_COMPONENT_ID}"
-    local link_patch='[
-      {"op": "add", "path": "/relations/-", "value": {
-        "rel": "System.LinkTypes.Related",
-        "url": "'"$component_url"'",
-        "attributes": {"comment": "Component link"}
-      }}
-    ]'
+    local link_patch
+    link_patch="$(jq -n -c --arg u "$component_url" \
+      '[{op: "add", path: "/relations/-", value: {rel: "System.LinkTypes.Related", url: $u, attributes: {comment: "Component link"}}}]')"
 
     if ! http_patch "$update_url" "$link_patch" "RD $rd_id component link"; then
       # Non-fatal - RD already updated
@@ -918,6 +922,7 @@ _adapter_create_item() {
 # Usage: _adapter_update_item <id> [--state <s>] [--field k=v ...]
 # Exit: 0 success, 1 skip (404), 2 error
 _adapter_update_item() {
+  _require_numeric_id "${1-}" "update_item" || return 2
   _check_config || return 2
 
   local work_item_id="$1"
@@ -982,36 +987,78 @@ _adapter_update_item() {
   http_patch "$update_url" "$patch_doc" "update work item $work_item_id"
 }
 
+# _azdo_link_type <text> — the link type <text> names, ignoring ASCII case, as
+# one of parent, child, related or satisfies. Returns 1, printing nothing,
+# unless the WHOLE value is one of them. Callers show and send only the name
+# printed here, or their own spelling of it, never <text> itself.
+_azdo_link_type() {
+  # Lowercase via tr, not ${var,,}: bash 3.2 (stock macOS) has no case
+  # expansion, and a "bad substitution" there exits 1, which reads as DECLINED.
+  # Under LC_ALL=C, because in a UTF-8 locale macOS tr stops at a malformed byte
+  # after printing what came before it, so "child<0xFF>..." would read as child.
+  # The '.' keeps a trailing newline, which $(...) would otherwise drop.
+  case "$(printf '%s.' "${1-}" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+    parent.)    echo parent ;;
+    child.)     echo child ;;
+    related.)   echo related ;;
+    satisfies.) echo satisfies ;;
+    *) return 1 ;;
+  esac
+}
+
 # _adapter_link_items — create a relationship between two work items
 # Usage: _adapter_link_items <from_id> <to_id> <link_type>
-# Link types: parent, related
-# Exit: 0 success, 1 skip (404), 2 error
+# Link types (matched ignoring case): Parent, Child, Related. Satisfies is
+# UNSUPPORTED: Azure DevOps has no such relation type (docs/board-port.md
+# § link_items).
+# Exit: 0 success, 1 skip (404), 2 error or UNSUPPORTED — the same code under
+# this adapter's registered legacy-exit2 deviation; only the "UNSUPPORTED:" line
+# on stderr tells them apart.
 _adapter_link_items() {
   # Both ids are spliced into request URLs (the PATCH target and the relation
   # url), so both are plain integers or the call is refused before any request.
   _require_numeric_id "${1-}" "link_items (from_id)" || return 2
   _require_numeric_id "${2-}" "link_items (to_id)" || return 2
-  _check_config || return 2
+  # A missing type is FAILED: "$3" unset would end the shell with exit 1, which
+  # reads as DECLINED.
+  if [ $# -lt 3 ]; then
+    echo "  ERROR: link_items requires <from_id> <to_id> <link_type>" >&2
+    return 2
+  fi
 
   local from_id="$1"
   local to_id="$2"
-  local link_type="$3"
+  local link_type
+  link_type="$(_azdo_link_type "$3")" || link_type=""
 
-  # Map port link types to AzDO relationship types
+  # Map port link types to AzDO relation types. The relation is written on
+  # from_id and its rel says what to_id is to from_id, so Parent (from is the
+  # parent of to) is -Forward ("Child" in the AzDO UI) and Child is -Reverse
+  # ("Parent" there). Azure DevOps keeps the other end itself, so Child(a,b) is
+  # the same link as Parent(b,a), and the pre-read below finds it either way.
   local rel_type
-  # Lowercase via tr, not ${var,,}: bash 3.2 has no case expansion (AB#989).
-  case "$(printf '%s' "$link_type" | tr '[:upper:]' '[:lower:]')" in
+  case "$link_type" in
     parent)
       rel_type="System.LinkTypes.Hierarchy-Forward"
+      ;;
+    child)
+      rel_type="System.LinkTypes.Hierarchy-Reverse"
       ;;
     related)
       rel_type="System.LinkTypes.Related"
       ;;
+    satisfies)
+      # Said, not substituted: writing a Related link here would report a
+      # relationship the board does not hold.
+      echo "  UNSUPPORTED: link_items Satisfies is not supported on the azuredevops adapter — Azure DevOps has no Satisfies relation type; link the Story to its Requirement as Related instead (docs/board-port.md § link_items)" >&2
+      return 2
+      ;;
     *)
-      echo "Error: Unsupported link type: $(_azdo_quoted "$(_azdo_shown "$link_type")")" >&2
+      echo "Error: Unsupported link type: $(_azdo_quoted "$(_azdo_shown "$3")")" >&2
       return 2
       ;;
   esac
+  _check_config || return 2
 
   # DRY-RUN: if no credentials available, log intended link and return
   _resolve_auth
@@ -1335,6 +1382,8 @@ _adapter_query_stale_claims() {
 # to RUNNER_ID (which itself must then be a resolvable identity to succeed).
 # Exit: 0 success (claimed), 1 already-claimed, 2 error
 _adapter_claim_item() {
+  # Exit 1 here means another runner won, so a bad or missing id must be 2.
+  _require_numeric_id "${1-}" "claim_item" || return 2
   _check_config || return 2
 
   local work_item_id="$1"
@@ -1361,11 +1410,9 @@ _adapter_claim_item() {
     return "$rc"
   fi
 
-  # Extract current state and revision
+  # Extract current state
   local current_state
-  local current_rev
   current_state="$(jq -r '.fields."System.State"' "$response_file")"
-  current_rev="$(jq -r '.rev' "$response_file")"
 
   # Check if already claimed (state != New)
   if [ "$current_state" != "$STATE_STORY_READY" ]; then
@@ -1373,13 +1420,20 @@ _adapter_claim_item() {
     return 1
   fi
 
-  # Attempt atomic claim using JSON-Patch test operation
-  local claim_patch='[
-    {"op": "test", "path": "/rev", "value": '"$current_rev"'},
-    {"op": "add", "path": "/fields/System.State", "value": "'"$STATE_STORY_IN_PROGRESS"'"},
-    {"op": "add", "path": "/fields/System.AssignedTo", "value": "'"$owner"'"},
-    {"op": "add", "path": "/fields/System.History", "value": "Claimed by '"$RUNNER_ID"'"}
-  ]'
+  # Attempt atomic claim using JSON-Patch test operation. One jq builds the whole
+  # body, so owner and RUNNER_ID are always data and it is never sent without
+  # its /rev test: an answer with no integer revision is refused.
+  local claim_patch
+  if ! claim_patch="$(jq -c --arg state "$STATE_STORY_IN_PROGRESS" --arg owner "$owner" --arg by "Claimed by $RUNNER_ID" '
+      if .rev | type == "number" and . == floor and . >= 1 then
+        [ {op: "test", path: "/rev", value: .rev},
+          {op: "add", path: "/fields/System.State", value: $state},
+          {op: "add", path: "/fields/System.AssignedTo", value: $owner},
+          {op: "add", path: "/fields/System.History", value: $by} ]
+      else error("no revision") end' "$response_file" 2>/dev/null)"; then
+    echo "  ERROR: claim_item $work_item_id — the board's answer has no integer revision; refusing to write" >&2
+    return 2
+  fi
 
   local update_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}"
 
@@ -1574,6 +1628,11 @@ _adapter_list_items() {
   _check_config || return 2
   local wit="$1" state="${2:-}"
 
+  # In WIQL a quote inside a string literal is written twice; left single, it
+  # would end the literal and the rest of the value would read as query text.
+  local q="'"
+  wit="${wit//$q/$q$q}" state="${state//$q/$q$q}"
+
   local wiql="SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.WorkItemType] = '${wit}'"
   [ -n "$state" ] && wiql="${wiql} AND [System.State] = '${state}'"
 
@@ -1635,6 +1694,8 @@ _adapter_list_items() {
 # Default: soft-delete to the recycle bin (~30-day restore). With --destroy:
 # permanent, irreversible. Exit: 0 success, 1 skip (404), 2 error.
 _adapter_delete_item() {
+  # An id carrying its own query string could ask for destroy=true.
+  _require_numeric_id "${1-}" "delete_item" || return 2
   _check_config || return 2
   local id="$1"; shift || true
   local destroy=""
@@ -1686,6 +1747,7 @@ _adapter_delete_item() {
 # 7.1-preview.3 — comments are not yet GA on the main wit API surface).
 # Exit: 0 success, 1 skip (404), 2 error.
 _adapter_add_comment() {
+  _require_numeric_id "${1-}" "add_comment" || return 2
   _check_config || return 2
   local work_item_id="$1"
   local text="$2"
@@ -1914,9 +1976,8 @@ _adapter_unlink_items() (
   local from_id to_id link_type rel_type
   from_id="$(_azdo_canon_id "$1")"
   to_id="$(_azdo_canon_id "$2")"
-  # Lowercase via tr, not ${var,,}: bash 3.2 (stock macOS) has no case
-  # expansion, and a "bad substitution" there exits 1, which reads as DECLINED.
-  case "$(printf '%s' "$3" | tr '[:upper:]' '[:lower:]')" in
+  link_type="$(_azdo_link_type "$3")" || link_type=""
+  case "$link_type" in
     parent)  link_type=Parent;  rel_type="System.LinkTypes.Hierarchy-Forward" ;;
     related) link_type=Related; rel_type="System.LinkTypes.Related" ;;
     *)

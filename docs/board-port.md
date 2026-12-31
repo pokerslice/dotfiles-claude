@@ -432,16 +432,46 @@ Create a relationship between two work items.
 
 ```sh
 link_items <from_id> <to_id> <link_type>
-# link_type — Parent    (from is parent of to)
-#             Child     (from is child of to)
-#             Related   (bidirectional)
-#             Satisfies (from satisfies to)
+# link_type — a type from the table below, matched ignoring case
 #
 # 0 PERFORMED · 1 DECLINED (either end not found) · 2 UNSUPPORTED · 3 FAILED
 ```
 
+The table between the anchors is machine-readable, and it is the one place the
+link types are declared. `tests/harness/board-port-links.bats` reads it and, for
+every adapter carrying the `@port-adapter` marker, requires each type to create
+exactly that link, or, where the last column names the platform, to report
+UNSUPPORTED and write nothing. The live adapters are run against
+request-recording stubs there, never a real board.
+
+<!-- contract:link-types:begin -->
+
+| Link type | Meaning | UNSUPPORTED on |
+|---|---|---|
+| `Parent` | from is the parent of to | *(none)* |
+| `Child` | from is a child of to: the same link as `Parent` with the ends swapped | *(none)* |
+| `Related` | bidirectional | *(none)* |
+| `Satisfies` | from (a Story) satisfies to (a Requirement) | `azuredevops` |
+
+<!-- contract:link-types:end -->
+
 An unknown `link_type` is FAILED — the caller asked for a relationship the
 contract does not define.
+
+**`Satisfies` per platform.** Azure DevOps has no Satisfies relation type (the
+relation types API of this project's organisation, read 2026-12-28, lists none).
+
+- **`azuredevops`** reports UNSUPPORTED before any request, and in no-write mode
+  too. It never writes another link in its place. The convention there is a
+  `Related` link from the Story to the Requirement, which the **caller** asks
+  for by name (`link_items <story> <requirement> Related`). That this is what a
+  Related link between the two means is a convention; nothing on the board
+  enforces it. The adapter is `legacy-exit2`, so UNSUPPORTED and FAILED are both
+  exit `2` there, and only stderr tells them apart: an `UNSUPPORTED:` line for
+  the first, an `Error:` or `ERROR:` line for the second.
+- **`github`** appends the reference to the Story's `Satisfies` Project field,
+  so `GH_FIELD_SATISFIES_ID` must be configured there.
+- **`mock`** stores the relation under its own name.
 
 **Idempotent on `azuredevops` and `mock` (AB#665).** If the identical relation
 is already on the board, `link_items` writes nothing, prints a note on stderr,
@@ -451,7 +481,10 @@ caller that applies the same link afterwards (`/refine`) must not fail. AzDO
 would otherwise reject the duplicate relation.
 
 - **`azuredevops`** first reads the source item's relations (the `get_relations`
-  path). It matches on the same relation type and the same target id; the URL
+  path). It matches on the same relation type and the same target id. `Parent`
+  is read and written as `System.LinkTypes.Hierarchy-Forward` and `Child` as
+  `System.LinkTypes.Hierarchy-Reverse`, both on `from_id`; Azure DevOps keeps
+  the other end, so `Child(a,b)` finds a link made as `Parent(b,a)`. The URL
   match ignores case, because AzDO answers with `workItems` and the project
   GUID. Both ids must be plain integers; anything else is FAILED (exit 2)
   before any request. How the pre-read's answer is treated:
@@ -768,8 +801,9 @@ unlink_items <from_id> <to_id> <link_type>
 ```
 
 Any other `link_type` (`Child`, `Satisfies`, …) is FAILED: unlinking it is not
-part of the contract. A link that does not exist is DECLINED, and nothing is
-written.
+part of the contract. A link made as `Child(a,b)` is the link `Parent(b,a)`, so
+remove it as `unlink_items <b> <a> Parent`. A link that does not exist is
+DECLINED, and nothing is written.
 
 | Platform | `Parent` | `Related` |
 |---|---|---|
@@ -1011,6 +1045,8 @@ registering the exit-code collapse does not stop every caller on both adapters.
    what enrolls it in every check below — nothing else enumerates adapters.
 2. Implement `_adapter_<operation>` for every operation in the table above, or
    omit the function to report UNSUPPORTED. Never stub one out to return `0`.
+   A link type the platform cannot express is UNSUPPORTED too: name the platform
+   in the last column of the [link_items](#link_items) table.
 3. Follow the outcome vocabulary. Declare `@failure-vocabulary: strict`;
    `legacy-exit2` is closed to new adapters.
 4. Resolve authority per the [Authority](#authority-req-524) clauses, and

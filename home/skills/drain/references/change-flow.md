@@ -43,22 +43,35 @@ the logged override this design exists to prevent.
 <!-- DEFERRED: AB#827 (SR-19) -->
 ```sh
 # The drain skill as one git tree sha: SKILL.md AND references/**, as on disk in
-# $HARNESS (SKILL.md § Ports) — dirty or clean, on any branch, from any cwd.
-# Creates nothing in $HARNESS/.git: the index and every object it creates live
-# in a throwaway dir, the harness store is only read (an alternate). With an old
+# $HARNESS (SKILL.md § Ports): an installed release's copy, which has no .git, or
+# a checkout, dirty or clean, on any branch, from any cwd. The same content gives
+# the same sha in both.
+# Creates nothing in $HARNESS nor in its .git: the index and every object it
+# creates live in a throwaway dir, a checkout's object store is only read (an
+# alternate), and a release copy gets a throwaway git dir. With an old
 # stamp as $1, it also prints what changed since that stamp, to stderr.
 drain_skill_tree() {
-  local d o rc=0
-  # $HARNESS must BE the harness checkout's top level, spelled absolute: `git -C ""`
+  local d o="" rc=0
+  # $HARNESS must BE the harness's top level, spelled absolute: `git -C ""`
   # and a relative path resolve against the cwd (a stale clone, an item worktree),
   # which would stamp THAT tree and read as current. Every caller fails closed.
   case ${HARNESS:-} in /*) ;; *) echo "[drain] \$HARNESS is unset or relative — STOP" >&2; return 1 ;; esac
-  [ -d "$HARNESS/home/skills/drain" ] \
-    && [ "$(git -C "$HARNESS" rev-parse --show-toplevel 2>/dev/null)" = "$HARNESS" ] \
-    || { echo "[drain] \$HARNESS is not a harness checkout's top level — STOP" >&2; return 1; }
-  o="$(git -C "$HARNESS" rev-parse --path-format=absolute --git-path objects)" || return 1
+  [ -d "$HARNESS/home/skills/drain" ] && [ "$(cd -P "$HARNESS" && pwd)" = "$HARNESS" ] \
+    || { echo "[drain] \$HARNESS is not the harness's top level — STOP" >&2; return 1; }
+  if [ "$(git -C "$HARNESS" rev-parse --show-toplevel 2>/dev/null)" = "$HARNESS" ]; then
+    o="$(git -C "$HARNESS" rev-parse --path-format=absolute --git-path objects)" && [ -n "$o" ] || return 1
+  else   # no checkout: only <store>/releases/<tag> with its manifest will do
+    { [ ! -e "$HARNESS/.git" ] && [ ! -L "$HARNESS/.git" ] && [ ! -L "$HARNESS/.release.json" ] \
+        && [ -f "$HARNESS/.release.json" ] && [ "$(basename "$(dirname "$HARNESS")")" = releases ]; } \
+      || { echo "[drain] \$HARNESS is neither a harness checkout's top level nor a release copy — STOP" >&2; return 1; }
+  fi
   d="$(mktemp -d "${TMPDIR:-/tmp}/drain-skill.XXXXXX")" || return 1   # macOS mktemp ignores TMPDIR
-  ( export GIT_INDEX_FILE="$d/index" GIT_OBJECT_DIRECTORY="$d/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$o"
+  ( if [ -z "$o" ]; then
+      unset GIT_DIR GIT_WORK_TREE
+      git init -q --bare --template= "$d/git" || exit 1
+      export GIT_DIR="$d/git" GIT_WORK_TREE="$HARNESS"
+    fi
+    export GIT_INDEX_FILE="$d/index" GIT_OBJECT_DIRECTORY="$d/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$o"
     g() { git -C "$HARNESS" -c core.fsmonitor=false "$@"; }
     mkdir "$d/objects" && g add -A -- home/skills/drain \
       && t="$(g write-tree --prefix=home/skills/drain/)" && printf '%s\n' "$t" \
@@ -100,19 +113,23 @@ worktree. `title` and `branch` remain for a human reading a stalled worktree.
 item was claimed under — `SKILL.md` and every `references/` page, which the
 installed `~/.claude/skills/drain` link resolves to in `$HARNESS`. It is built in
 a throwaway index and object directory, so it is the content on disk (a dirty
-harness tree counts), the same from any cwd and on any branch, and equal to `git
--C "$HARNESS" rev-parse HEAD:home/skills/drain` when that tree is clean — and it
+harness tree counts), the same from any cwd and on any branch, and equal to the
+tree `HEAD:home/skills/drain` of the commit that is checked out clean, or that the
+release was made from. In a checkout it
 creates nothing in `$HARNESS/.git` (it may refresh the mtime of existing
-objects), so a sandbox that denies `.git` writes does not fail every claim. It
+objects), so a sandbox that denies `.git` writes does not fail every claim; a
+release copy has no `.git`, gets a throwaway one outside it, and nothing is
+written into it. It
 refuses (exit **1**) unless `$HARNESS` is absolute, holds `home/skills/drain`,
-and is its own `rev-parse --show-toplevel` — an unset or relative `$HARNESS`
+and is either its own `rev-parse --show-toplevel` or a release copy
+(`<store>/releases/<tag>`, with its manifest) — an unset or relative `$HARNESS`
 would otherwise stamp whatever checkout the cwd is in, and the baseline and every
 check would then agree on the wrong tree. `git add` still applies the harness's clean filters
 (`.gitattributes`), exactly as a commit would, which is what makes a clean stamp
 equal the committed tree; the fsmonitor is switched off for the throwaway index.
-A clean-tree stamp stays diffable while its commit is in the harness; a
-dirty-tree stamp's objects are thrown away with the temp dir, so its resume is a
-full re-read. The hook does not read it, so a marker
+In a checkout a clean-tree stamp stays diffable while its commit is there; a
+dirty-tree stamp's objects are thrown away with the temp dir, and a release copy
+keeps no objects at all, so there a changed stamp means a full re-read. The hook does not read it, so a marker
 without one (written before AB#783, or by a non-drain flow) is still a valid
 grant; a drain runs the check below at the points it names.
 The rule and its bounds: `parallel.md` § One writer per workspace. **Never write the marker to `$(git rev-parse
@@ -137,7 +154,7 @@ compares the drain skill in `$HARNESS` now with two stamps:
 It runs at seven points, the same block each time:
 - **on resume**, with every inherited marker (SKILL.md § 0 step 1);
 - **immediately before the § 1 gate**, with every inherited marker —
-  unconditionally, so a re-projection during § 0 (step 1's pull and `install.sh`)
+  unconditionally, so a rollout during § 0 (a step 1 repair by the Operator)
   is caught before the plan is approved (SKILL.md § 1);
 - **before every claim**, before `claim_item` and so before the item's marker is
   written, with every live marker (SKILL.md § 2a) — an item claimed after a
@@ -150,16 +167,18 @@ It runs at seven points, the same block each time:
   marker — every item in any track that still has one, not only the one being
   published (SKILL.md § 2f);
 - **immediately before every `queue.sh integrate`**, unconditionally (SKILL.md
-  § 2f) — a re-projection is how a skill change reaches `$HARNESS`, and the
-  operator or another session can make one the drain never sees, so a check from
+  § 2f) — a rollout is how a skill change reaches the runtime, and the
+  operator can make one the drain never sees, so a check from
   before it says nothing about the skill the item is integrated and written back
   under;
 - **before the § 4 batch close**, with any marker still live — usually none, so
   the baseline is the check (SKILL.md § 4).
 
-A batch can outlive the skill it was planned under: a landing that touches
-`home/skills/drain/` makes the projection source stale, the operator re-projects
-it, and `$HARNESS` then holds a skill the batch never read. The handling is the
+A batch can outlive the skill it was planned under: the operator rolls out
+another release while it runs, and the installed drain skill is then one the
+batch never read (`$HARNESS` is derived afresh from the link for every check,
+SKILL.md § Ports: a value kept from before names the old release). A landing alone
+changes nothing that is installed. The handling is the
 same at every point, below and in SKILL.md § 0 step 1. (AB#822: PR 171 changed
 the drain skill while AB#798 was in review; only a resume checked.)
 
@@ -220,8 +239,8 @@ exit 0
 ```
 **0** = current: the baseline and every marker. **3** = changed: the printed
 `--stat` names the pages that changed, to re-read — or, when there is no stamp or
-the old tree is in no object store (a dirty-tree stamp, one another clone made, or
-a commit since rewritten and pruned), nothing can be diffed and the remedy is a
+the old tree is in no object store (any change between release copies, a dirty-tree
+stamp, one another clone made, or a commit since rewritten and pruned), nothing can be diffed and the remedy is a
 full re-read. **4** = tampering, and nothing changed: a malformed baseline or
 marker value, or a marker that is missing, not a regular file, not a work-item
 marker or reached through a symlink. Nothing runs with the value and it is
