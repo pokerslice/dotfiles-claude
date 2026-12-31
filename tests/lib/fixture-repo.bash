@@ -38,6 +38,7 @@
 # a git that runs `gc --auto` instead. A clone does not copy its source's local
 # config, so each repository that is committed in, fetched in or pushed to and
 # then cloned needs its own.
+# DEFERRED: AB#1179 — R-1, R-4
 fixture_repo_quiet() {
   local gitdir="$1"
   [ ! -d "$gitdir/.git" ] || gitdir="$gitdir/.git"

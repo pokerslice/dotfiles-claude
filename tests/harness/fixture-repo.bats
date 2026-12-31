@@ -8,6 +8,7 @@
 # `clone` and a --bare or --mirror option, in either order. It does NOT see an
 # option or a subcommand held in a variable, a git alias, or a command spread
 # over lines without a backslash.
+# DEFERRED: AB#1179 — R-2, R-3, R-5
 
 load '../lib/fixture-repo'
 
