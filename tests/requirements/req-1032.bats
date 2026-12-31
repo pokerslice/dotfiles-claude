@@ -1965,6 +1965,209 @@ trunk_repo() {  # trunk_repo <name> -- sets H, MARKED, UNMARKED
   done
 }
 
+# --- the review round's cases (AB#1160) ---------------------------------------
+
+# The gate on repository $2 under /bin/bash (3.2 on macOS; a newer one on Linux,
+# where the two runs are of one version) and under the bash on PATH, with the
+# directory $3, when given, ahead of its PATH. For a runtime that differs,
+# "judged" is the refusal and "confirmed" is a question with no release named.
+verdict_under_both() {  # verdict_under_both judged|confirmed <repo> [dir]
+  local b
+  while IFS= read -r b; do
+    printf '#!/bin/sh\nPATH="%s$PATH" exec "%s" "%s"\n' "${3:+$3:}" "$b" "$HOME/.claude/hooks/gate-runtime-currency.sh" \
+      >"$PARENT/gate-both"
+    chmod +x "$PARENT/gate-both"
+    integrate "$2" "$PARENT/gate-both"
+    if [ "$1" = judged ]; then
+      assert_refused && grep -qF 'differs from its declared release' <<<"$GATE_ERR" \
+        || { echo "$b: not judged"; show_gate; return 1; }
+    else
+      assert_proceeds && [ "$(decision)" = ask ] && ! grep -qF 'release in effect' <<<"$GATE_OUT" \
+        || { echo "$b: not merely confirmed"; show_gate; return 1; }
+    fi
+  done < <(both_bashes)
+}
+
+# A git in directory $1 that runs $2 (shell code, the real git's path in $real)
+# before the real git.
+git_shim() {
+  mkdir -p "$1"
+  printf '#!/bin/sh\nreal="%s"\n%s\nexec "$real" "$@"\n' "$(command -v git)" "$2" >"$1/git"
+  chmod +x "$1/git"
+}
+
+# git lists a ref whose commit is missing and exits 0; bash 3.2 and 5 once read
+# that list differently.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): an origin/main or a checked-out branch whose commit is missing is judged, under either bash" {
+  rolled_out_and_merging
+  runtime_differs
+  local how
+  for how in main checked-out; do
+    trunk_repo "missing-$how"
+    case "$how" in
+      main)
+        printf '%040d\n' 1 >"$H/.git/refs/remotes/origin/main" ;;
+      checked-out)
+        printf '%040d\n' 1 >"$H/.git/refs/heads/gone"
+        g -C "$H" symbolic-ref HEAD refs/heads/gone ;;
+    esac
+    verdict_under_both judged "$H" || { echo "$how"; return 1; }
+  done
+}
+
+# Many refs: each is read, and no time is asserted. What keeps the time linear is
+# the shape, a line printed for each ref and nothing appended to.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): of many refs of origin each is read, and the scan grows no variable for them" {
+  local fns
+  fns="$(bash -c '. "$1"; for f in $(compgen -A function); do
+      case "$f" in _hook_origin_*) declare -f "$f" ;; esac; done' _ "$REPO_ROOT/home/hooks/lib.sh")"
+  grep -qF 'diff-tree' <<<"$fns"
+  ! grep -F '+=' <<<"$fns" || return 1
+  # what the loop over the refs assigns: the ref's tree and the empty tree
+  fns="$(bash -c '. "$1"; declare -f _hook_origin_pairs' _ "$REPO_ROOT/home/hooks/lib.sh")"
+  run bash -c 'grep -oE "(^|[ ;])[A-Za-z_]+=" | tr -d " ;" | LC_ALL=C sort -u | tr "\n" " "' <<<"$fns"
+  [ "$output" = 'IFS= empty= tree= ' ] || { echo "assigns: $output"; return 1; }
+
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo many
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  local i
+  for ((i = 100; i < 400; i++)); do echo "create refs/remotes/origin/b$i $UNMARKED"; done \
+    | g -C "$H" update-ref --stdin
+  verdict_under_both confirmed "$H"
+  # the first and the last in git's order
+  for i in a zz; do
+    g -C "$H" update-ref "refs/remotes/origin/$i" "$MARKED"
+    verdict_under_both judged "$H" || { echo "$i"; return 1; }
+    g -C "$H" update-ref -d "refs/remotes/origin/$i"
+  done
+}
+
+# An origin/HEAD that holds a commit itself has no target with a line of its own.
+# An older git may warn about a symbolic one that dangles, which says nothing.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a plain origin/HEAD is read like any ref of origin, and only a symbolic one is skipped" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo plain-head
+  g -C "$H" symbolic-ref -d refs/remotes/origin/HEAD
+  g -C "$H" update-ref -d refs/remotes/origin/trunk
+  g -C "$H" update-ref --no-deref refs/remotes/origin/HEAD "$UNMARKED"
+  verdict_under_both confirmed "$H"
+  g -C "$H" update-ref --no-deref refs/remotes/origin/HEAD "$MARKED"
+  verdict_under_both judged "$H"
+  echo garbage >"$H/.git/refs/remotes/origin/HEAD"
+  verdict_under_both judged "$H"
+  # such a warning, for a symbolic origin/HEAD and for a plain one
+  git_shim "$PARENT/warns" 'case "$*" in
+    *for-each-ref*refs/remotes/origin) echo "warning: ignoring broken ref refs/remotes/origin/HEAD" >&2 ;;
+  esac'
+  rm "$H/.git/refs/remotes/origin/HEAD"
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  verdict_under_both confirmed "$H" "$PARENT/warns"
+  g -C "$H" symbolic-ref -d refs/remotes/origin/HEAD
+  g -C "$H" update-ref --no-deref refs/remotes/origin/HEAD "$UNMARKED"
+  verdict_under_both judged "$H" "$PARENT/warns"
+}
+
+# bash 5.2 in a UTF-8 locale reads a ref name that ends in half a character
+# together with the line after it; 3.2 and 5.3 do not. The verdict below shows it
+# under 5.2 only; what shows it under any bash is the locale git is started in.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): origin's refs are read in the C locale, whatever the caller's" {
+  local utf8
+  utf8="$(locale -a | grep -ixE '(en_US|C)\.utf-?8' | LC_ALL=C sort -r | head -n 1)" || true
+  [ -n "$utf8" ] || skip "no en_US or C locale in UTF-8 on this machine"
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo half-a-character
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  g -C "$H" update-ref refs/remotes/origin/trunk "$MARKED"
+  g -C "$H" pack-refs --all
+  # packed, since a disk may not take such a file name; sorted just before trunk
+  printf '%s refs/remotes/origin/trunj\303\n' "$UNMARKED" >>"$H/.git/packed-refs"
+  sed '1s/ sorted//' "$H/.git/packed-refs" >"$PARENT/packed" && cp "$PARENT/packed" "$H/.git/packed-refs"
+  [ "$(g -C "$H" for-each-ref --format=x refs/remotes/origin | wc -l | tr -d ' ')" -eq 2 ]
+  git_shim "$PARENT/locale" 'case "$*" in
+    *for-each-ref*refs/remotes/origin*) echo "${LC_ALL-unset}" >>"'"$PARENT/locales"'" ;;
+  esac'
+  export LC_ALL="$utf8"
+  verdict_under_both judged "$H" "$PARENT/locale"
+  [ "$(LC_ALL=C sort -u "$PARENT/locales")" = C ] || { cat "$PARENT/locales"; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a replace ref does not make a tree that holds the gate's file read as one that does not" {
+  rolled_out_and_merging
+  runtime_differs
+  local how tree
+  for how in main another-ref empty-tree checked-out; do
+    trunk_repo "replaced-$how"
+    case "$how" in
+      main)
+        g -C "$H" update-ref refs/remotes/origin/main "$MARKED" ;;
+      another-ref|empty-tree)
+        g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+        g -C "$H" update-ref refs/remotes/origin/renamed "$MARKED" ;;
+      checked-out)
+        g -C "$H" update-ref refs/heads/main "$MARKED" ;;
+    esac
+    if [ "$how" = empty-tree ]; then
+      tree="$(g -C "$H" mktree </dev/null)"
+      g -C "$H" replace "$tree" "$(g -C "$H" rev-parse "$MARKED^{tree}")"
+    else
+      g -C "$H" replace "$MARKED" "$UNMARKED"
+      ! g -C "$H" cat-file -e "$MARKED:home/hooks/gate-runtime-currency.sh" 2>/dev/null \
+        || { echo "$how: nothing is replaced"; return 1; }
+    fi
+    verdict_under_both judged "$H" || { echo "$how"; return 1; }
+  done
+}
+
+# git fetches what a refspec names under refs/remotes/origin, tags included.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a ref of origin that is a tag is read for the commit it leads to" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo tags
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  g -C "$H" tag -a -m t unmarked "$UNMARKED"
+  g -C "$H" tag -a -m t of-a-tree "$MARKED^{tree}"
+  g -C "$H" tag -a -m t marked "$MARKED"
+  g -C "$H" tag -a -m t of-marked refs/tags/marked 2>/dev/null
+  local t
+  for t in unmarked of-a-tree; do
+    g -C "$H" update-ref "refs/remotes/origin/$t" "$(g -C "$H" rev-parse "refs/tags/$t")"
+  done
+  verdict_under_both confirmed "$H"
+  for t in marked of-marked; do
+    g -C "$H" update-ref "refs/remotes/origin/$t" "$(g -C "$H" rev-parse "refs/tags/$t")"
+    verdict_under_both judged "$H" || { echo "$t"; return 1; }
+    g -C "$H" update-ref -d "refs/remotes/origin/$t"
+  done
+  # a git that does not follow a tag of a tag to its end says what it stopped at
+  git_shim "$PARENT/shallow-tags" 'case "$*" in
+    *for-each-ref*refs/remotes/origin) "$real" "$@"; echo " refs/remotes/origin/of-marked tag"; exit ;;
+  esac'
+  verdict_under_both judged "$H" "$PARENT/shallow-tags"
+}
+
+# Whatever a refspec fetched under origin counts: here the ref of a
+# pull request, in a clone with no branch under the first name.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): where the first name has no branch, a pull request's ref fetched under origin counts" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo pull-request
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  verdict_under_both confirmed "$H"
+  g -C "$H" update-ref refs/remotes/origin/pr/7 "$MARKED"
+  verdict_under_both judged "$H"
+}
+
 # @falsifies hook:gate-runtime-currency
 @test "hardening (supporting, proves no scenario): a link of the release whose target gained a trailing newline differs" {
   ln -s debugger.md "$WS/home/agents/alias.md"

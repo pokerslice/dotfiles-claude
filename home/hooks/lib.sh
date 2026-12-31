@@ -1183,12 +1183,14 @@ hook_newer_release() {
 # any other index-refreshing call to the gate; the test "a hostile
 # harness-looking cwd is judged without running any of its code" goes red if one
 # is.
+# Replace refs are ignored: under refs/replace/* git would answer about another
+# object than the one a ref names, and a marked tree could read as an empty one.
 printf -v _HOOK_NO_TRANSPORT '\n%0256d' 0
 _hook_git() {
   env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
     -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
     -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_EXTERNAL_DIFF \
-    GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL="$_HOOK_NO_TRANSPORT" \
+    GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL="$_HOOK_NO_TRANSPORT" \
     git --no-pager -c help.autocorrect=0 -c fetch.bundleURI= \
     -c core.fsmonitor=false -c core.untrackedCache=false \
     -c core.hooksPath=/dev/null -c diff.external= -c core.pager=cat "$@"
@@ -1233,7 +1235,7 @@ hook_currency_branch() {
 # and lists none of that name. show-ref takes exactly this ref, and ls-tree its
 # object: given the name, ls-tree would go on to a tag or branch that shadows it.
 _hook_marker_absent() {
-  local oid out nl=$'\n'
+  local oid out line
   if oid="$(_hook_git -C "$1" show-ref --verify --hash "$2" 2>/dev/null)"; then
     out="$(_hook_git -C "$1" ls-tree --full-tree "$oid" -- "$HOOK_HARNESS_MARKER" 2>/dev/null)" && [ -z "$out" ]
     return
@@ -1241,25 +1243,37 @@ _hook_marker_absent() {
   # A broken ref git only warns about, by name; that is not absent. Nor is HEAD.
   [ "$2" != HEAD ] || return 1
   out="$(_hook_git -C "$1" for-each-ref --format='%(refname)' "$2" 2>&1)" || return 1
-  # The refs below the name (main/x) are listed too, and say nothing of it.
-  out="$nl$out"
-  [[ ${out//"$nl$2/"/} != *"$2"* ]]
-}
-
-# _hook_origin_unmarked <repo> — git says that no branch of origin holds the
-# harness marker (a ref to no commit is no branch). One diff-tree reads every
-# branch's tree against the empty one, since a git call for each branch would
-# outlast the caller's deadline in a repository with many. It names each pair it
-# was given and then what that tree has at the marker's path, so anything but the
-# pairs themselves is the marker, or a tree git could not read: 1, as for a ref
-# git warns about. Its status alone does not say (a missing root tree is exit 0).
-_hook_origin_unmarked() {
-  local list line tree empty pairs='' out whole='' nl=$'\n'
-  list="$(_hook_git -C "$1" for-each-ref --format='%(tree) %(refname)' refs/remotes/origin 2>&1)" || return 1
+  # Line by line, not by replacing in the whole text: bash 3.2 ends the pattern
+  # of ${out//"$2/"/} at the slash inside the quotes.
   while IFS= read -r line; do
     case "$line" in
-      .) whole=1; continue ;;                           # the end: every line was read
-      ''|*' refs/remotes/origin/HEAD'|' '*) continue ;; # HEAD's target has its own line; no commit
+      .) return 0 ;;          # the end: every line was read
+      "$2"/*) ;;              # a ref below the name (main/x) says nothing of it
+      *"$2"*) return 1 ;;
+    esac
+  done < <(printf '%s\n.\n' "$out")
+  return 1
+}
+
+# _hook_origin_pairs <for-each-ref's lines> <what a symbolic origin/HEAD names,
+# empty when it is no symbolic ref> — "<empty tree> <tree>" for each ref listed
+# that names a commit, itself or through tags; a ref to a tree or a blob is
+# passed over. A symbolic origin/HEAD is skipped, its target having a line of its
+# own; a plain one is read like any other. 1 for a line that is none of these,
+# for a tag git did not follow to its end, and for a list not read to the end.
+# Each pair is printed as it is found: appending to a variable copies all of it
+# every time, and with many thousand refs that outlasts the caller's deadline.
+_hook_origin_pairs() {
+  local line tree empty
+  while IFS= read -r line; do
+    case "$line" in
+      .) return 0 ;;                                    # the end: every line was read
+      *' refs/remotes/origin/HEAD '*) [ -z "$2" ] || continue ;;
+      *' refs/remotes/origin/HEAD') [ -z "$2" ] || continue ;;  # a warning about it
+    esac
+    case "$line" in
+      *' tag') return 1 ;;                              # a tag of a tag, not followed
+      ''|' '*) continue ;;                              # no commit
       *' refs/remotes/origin/'*) tree="${line%% *}" ;;
       *) return 1 ;;
     esac
@@ -1268,33 +1282,64 @@ _hook_origin_unmarked() {
       40) empty=4b825dc642cb6eb9a060e54bf8d69288fbee4904 ;;
       *)  empty=6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321 ;;
     esac
-    pairs+="${pairs:+$nl}$empty $tree"
-  done < <(printf '%s\n.\n' "$list")
-  [ -n "$whole" ] || return 1
+    printf '%s %s\n' "$empty" "$tree"
+  done < <(printf '%s\n.\n' "$1")
+  return 1
+}
+
+# _hook_origin_unmarked <repo> — git says that no ref under refs/remotes/origin
+# that names a commit holds the harness marker. One diff-tree reads every such
+# ref's tree against the empty one, since a git call for each would outlast the
+# caller's deadline in a repository with many. It names each pair it was given and
+# then what that tree has at the marker's path, so anything but the pairs
+# themselves is the marker, or a tree git could not read: 1, as for a ref git
+# warns about. Its status alone does not say (a missing root tree is exit 0).
+# %(*tree) is the tree of the commit a tag leads to.
+_hook_origin_unmarked() {
+  local list head pairs out
+  list="$(_hook_git -C "$1" for-each-ref --format='%(tree)%(*tree) %(refname) %(*objecttype)' refs/remotes/origin 2>&1)" || return 1
+  head="$(_hook_git -C "$1" symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null)" || head=''
+  pairs="$(_hook_origin_pairs "$list" "$head")" || return 1
   [ -n "$pairs" ] || return 0
   out="$(printf '%s\n' "$pairs" | _hook_git -C "$1" diff-tree --stdin -r -- "$HOOK_HARNESS_MARKER" 2>&1)" \
     && [ "$out" = "$pairs" ]
 }
 
 # hook_is_harness <repo> — is <repo> a harness checkout? Keyed on the harness
-# MARKER (this gate's own file) on origin's branch under each name
-# hook_currency_branch gives — never the working tree, which the change being
-# judged controls. Where the branch under the first name is not there (origin
-# renamed its default branch and a fetch pruned it, or the name was a wrong
-# guess), any branch of origin may be the default one, and each is read.
-# Unenforced: while the first name has a branch, a default branch under neither
-# name is not looked at. HEAD is consulted only to WIDEN scope: a harness clone
-# none of whose branches was found is still in scope while the commit checked out
-# holds the marker. 1 only when git has said that none of them holds it (a ref
-# that does not exist holds none): where it could not tell, the repository counts
-# as a harness, so that its merge is judged.
+# MARKER (this gate's own file), never the working tree, which the change being
+# judged controls. What is read:
+#   * origin's branch under each name hook_currency_branch gives;
+#   * where the first name has no branch (origin renamed its default branch and a
+#     fetch pruned it, or the name was a wrong guess), every ref under
+#     refs/remotes/origin that names a commit, itself or through tags. Whatever a
+#     refspec fetched there counts, whoever wrote it: the ref of a pull request
+#     too. A plain (not symbolic) origin/HEAD is read only here;
+#   * the commit checked out, only to WIDEN scope.
+# Unenforced, so a harness checkout can be taken for none:
+#   * while the first name has a branch, a default branch under neither name is
+#     not looked at;
+#   * in a directory below refs/remotes/origin that cannot be read, git lists no
+#     ref and says nothing (exit 0), so the reading of every ref misses them;
+#   * a remote not called origin is not looked at.
+# 1 only when git has said that nothing read holds the marker (a ref that does
+# not exist holds none): where it reports that it cannot tell, the repository
+# counts as a harness, so that its merge is judged.
+# DEFERRED: AB#1171 — CR-3 default-branch-guard-stale-head, R-1
+# unrelated-warning-judges-ordinary-repo, R-2 stale-gate-header, R-3
+# doc-overstates-gap, R-4 doc-overstates-refusal, R-5
+# untested-announcement-in-stale-clone.
 hook_is_harness() {
-  local d="$1" names b head
+  # Bytes, whatever the caller's locale, for every read and match from here
+  # down: in a UTF-8 one, bash 5.2's read takes in the newline after a ref name
+  # that ends in half a character, and the next line is never seen on its own.
+  local LC_ALL=C
+  local d="$1" names b first='' head
   names="$(hook_currency_branch "$d")" || return 0
   for b in $names; do          # no name git accepts holds a blank or a glob
+    first="${first:-$b}"
     _hook_marker_absent "$d" "refs/remotes/origin/$b" || return 0
   done
-  _hook_git -C "$d" show-ref --verify --quiet "refs/remotes/origin/${names%%$'\n'*}" 2>/dev/null \
+  _hook_git -C "$d" show-ref --verify --quiet "refs/remotes/origin/$first" 2>/dev/null \
     || _hook_origin_unmarked "$d" || return 0
   # The branch HEAD is on may have no commit yet. Detached: HEAD itself.
   head="$(_hook_git -C "$d" symbolic-ref --quiet HEAD 2>/dev/null)" || head=HEAD

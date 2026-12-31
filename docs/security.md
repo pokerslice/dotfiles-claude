@@ -419,15 +419,24 @@ pre-filter cannot see), `find -exec`/`-execdir`, `parallel` — is not detected 
 all, so it is not gated. `DEFERRED: AB#649`.
 
 **What the runtime is judged against.** This holds for a merge of a **harness
-repository**: one that holds the gate's own file on the branch of origin that
-`origin/HEAD` names (`init.defaultBranch` where it names none), on origin's `main`, or
-in the commit checked out, and one of which git cannot tell (`hook_is_harness`). Where
-the branch so named is not there, as after a rename of origin's default branch and a
-pruning fetch, every branch of origin is read. Those are origin's branches as the clone
-last fetched them. Unenforced: while the named branch is there, a default branch that
-goes by neither name is not looked at, so a merge from such a clone, with a commit
-checked out that lacks the file, is not judged. An object a partial clone lacks is not
-fetched, since the repository's configuration names the
+repository** and of one of which git reports that it cannot tell (`hook_is_harness`).
+A harness repository holds the gate's own file on origin's branch under one of two
+names, the one `origin/HEAD` names (`init.defaultBranch`, else `main`, where it names
+none) and `main`, or in the commit checked out. Where the first of the two has no
+branch, as after a rename of origin's default branch and a pruning fetch, every ref
+under `refs/remotes/origin` that names a commit, itself or through tags, is read too,
+and a plain (not symbolic) `origin/HEAD` is read only then. Those are the refs as the
+clone last fetched them, and whatever a refspec fetched there counts, whoever wrote
+it: the refs of pull requests as well, those from people who cannot push to origin
+included. Replace refs are ignored. Unenforced, so a harness repository can be taken
+for none: while the first of the two names has a branch, a default branch under neither
+is not looked at; in a directory below `refs/remotes/origin` that cannot be read git
+lists no ref and reports nothing, so the reading of every ref misses those in it; and a
+remote not called `origin` is not looked at. In those cases only what else is read
+decides, and where none of it holds the file the merge is not judged. An object a
+partial clone lacks is not fetched, so a tree it lacks, as in a treeless clone of an
+ordinary repository, is one git cannot tell about. Nothing is fetched since the
+repository's configuration names the
 command that would: `GIT_NO_LAZY_FETCH` prevents it, and a git that does not know that
 variable is left no transport, alias or bundle address it could use (`_hook_git`;
 tested with the installed git made to ignore the variable, not with an old one). In any
