@@ -1235,6 +1235,31 @@ JSON
   gh_relations 5 "[$satisfies]"
 }
 
+@test "REQ-509: github — order links are recorded and removed for ids given with leading zeros" {
+  gh_order_setup
+  local op want
+  # The issue that GitHub's answer names, #5, has its zero on either side.
+  while read -r want op; do
+    # shellcheck disable=SC2086  # an operation and its arguments
+    gh_live $op
+    [ "$status" -eq 0 ] && [ "$(order_links)" = "${want#-}" ] || { echo "$op exited $status, links '$(order_links)': $stderr"; return 1; }
+  done <<'ROWS'
+4:5, _adapter_link_items 04 05 Predecessor
+- _adapter_unlink_items 04 05 Predecessor
+4:5, _adapter_link_items 05 04 Successor
+- _adapter_unlink_items 05 04 Successor
+ROWS
+}
+
+@test "REQ-509: github — an order link already there is FAILED, not PERFORMED, when either list is not whole" {
+  local hidden
+  # A blocker that GitHub does not show (#990), of the earlier or of the later issue.
+  for hidden in 990:4 990:5; do
+    gh_order_setup 4:5 "$hidden"
+    gh_refuses "whole list of the issues that come before it" _adapter_link_items 4 5 Predecessor || { echo "$hidden"; return 1; }
+  done
+}
+
 @test "REQ-509: github — an order link whose write is lost is FAILED, and its outcome is called unknown" {
   gh_order_setup 6:5
   export STUB_WRITE=DOWN

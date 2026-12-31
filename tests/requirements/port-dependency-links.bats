@@ -68,13 +68,15 @@ printf '200'
 SH
   cat >"$STUBDIR/gh" <<'SH'
 #!/bin/bash
-argv="$*" o="" r="" n=""
+argv="$*" o="" r="" n="" i=""
 for a in "$@"; do
-  case "$a" in o=*|owner=*) o="${a#*=}" ;; r=*|repo=*) r="${a#*=}" ;; n=*|number=*) n="${a#*=}" ;; esac
+  case "$a" in o=*|owner=*) o="${a#*=}" ;; r=*|repo=*) r="${a#*=}" ;; n=*|number=*) n="${a#*=}" ;; i=*) i="${a#*=}" ;; esac
 done
 printf 'gh %s\n' "${argv//$'\n'/ }" >>"$STUB_LOG"
 case "$argv" in
   "auth status"|"issue comment "*) exit 0 ;;
+  # As GitHub does, the answer names the issue that was changed.
+  "api graphql "*mutation*"addBlockedBy("*) printf '{"data":{"addBlockedBy":{"issue":{"number":%s}}}}\n' "${i##*#}" ;;
   "api graphql "*mutation*) echo '{"data":{}}' ;;
   "api graphql "*) printf '{"data":{"repository":{"issue":{"id":"I_%s","repository":{"nameWithOwner":"%s"},"parent":null,"blockedBy":{"totalCount":0,"nodes":[]},"blocking":{"totalCount":0,"nodes":[]},"projectItems":{"nodes":[{"id":"PVTI_%s","project":{"id":"PVT_order"},"fieldValueByName":null}]}}}}}\n' "$o/$r#$n" "$o/$r" "$o/$r#$n" ;;
   *) echo "unexpected gh call: $argv" >&2; exit 1 ;;

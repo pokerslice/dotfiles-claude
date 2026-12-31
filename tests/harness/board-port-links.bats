@@ -712,6 +712,17 @@ Satisfies {"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PVTI_
 ROWS
 }
 
+@test "AB#1135: github link_items is PERFORMED for ids given with leading zeros, for every link type that writes a field or relation" {
+  local type observed
+  for type in Parent Child Predecessor Successor Satisfies; do
+    links_case "$BOARDS" github
+    links_port link_items 04 005 "$type"
+    [ "$rc" -eq 0 ] || { echo "$type exited $rc: $(cat "$CASE_DIR/err")"; return 1; }
+    observed="$(links_observe_github)"
+    [ "$observed" = "$(links_canonical "$type" 4 5)" ] || { echo "$type wrote '$observed'"; return 1; }
+  done
+}
+
 # links_utf8_locale — a UTF-8 locale of this machine, or nothing.
 links_utf8_locale() {
   local all; all="$(locale -a 2>/dev/null | grep -iE '\.utf-?8$')"
