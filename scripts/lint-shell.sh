@@ -63,10 +63,10 @@ if [ "$have" != "$SHELLCHECK_PINNED" ]; then
   echo "warning: $msg" >&2
 fi
 
-# The file set CI and the bar share on main: the pre-commit hook plus every
+# The file set CI and the bar share on main: the git hooks plus every
 # shipped *.sh under scripts/ and home/hooks/. Filenames from the tree being
 # gated are never word-split into argv -- -exec passes each as a single
 # argument, so a crafted name like `x --count y.sh` cannot smuggle a flag onto
 # the linter's command line.
-shellcheck scripts/git-hooks/pre-commit
+shellcheck scripts/git-hooks/*
 find scripts home/hooks -name '*.sh' -exec shellcheck {} +

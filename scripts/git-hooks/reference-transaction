@@ -1,0 +1,126 @@
+#!/bin/sh
+# scripts/git-hooks/reference-transaction — the local default branch only moves
+# to a commit that is already on the server.
+#
+# A REAL git hook, wired like pre-commit (core.hooksPath, scripts/install.sh),
+# NOT a Claude Code PreToolUse hook. guard-default-branch.sh reads the TEXT of a
+# command and fails open on every spelling it does not recognise (docs/security.md
+# § Permissions, "default-branch guard bypass classes"). Git runs this hook when
+# a ref is about to move, so quoting, variables, nested shells, scripts and most
+# other git commands (merge, reset, rebase, cherry-pick, am, update-ref,
+# branch -f) make no difference to it.
+#
+# It refuses a move of refs/heads/main unless the new commit is already in the
+# server's main as last fetched, or already in local main. Moving main forward
+# after a fetch, going back, deleting it and `git gc` all pass (going back can be
+# refused after a shallow fetch has cut the history). With no
+# refs/remotes/origin/main there is nothing to compare with, and it allows.
+#
+# Git starts it for almost every ref update, so it leaves before running git
+# unless main or origin/main is in the transaction.
+#
+# Any ASCII letter case counts as main: on a case-insensitive filesystem (macOS)
+# the ref refs/heads/Main is the same file as refs/heads/main.
+#
+# "main" is written here, not looked up. This hook serves this repository only,
+# and the lookup (origin/HEAD, init.defaultBranch) is local state that any
+# command can rewrite.
+#
+# It is a guardrail with known ways past it. The list is in docs/security.md
+# § Permissions, "a second layer inside git"; the main ones are git started
+# inside .git or with --git-dir (when core.hooksPath is relative it then finds no
+# hook, silently), renaming a branch onto main, and git's own settings. There is
+# no override variable of our own, because a command's own environment reaches
+# this hook. The protect-main ruleset is the boundary.
+[ "${1:-}" = prepared ] || exit 0
+
+# Read the whole transaction first. One fetch can move origin/main and main
+# together, and then the new origin/main is what main has to match.
+set --
+tip="" others=""
+while read -r _ new ref; do
+  case "$new" in
+    *[!0]*) ;;
+    *) continue ;; # deleted, or its loose file pruned by pack-refs
+  esac
+  case "$ref" in
+    refs/remotes/origin/main) tip="$new" ;;
+    [Rr][Ee][Ff][Ss]/[Rr][Ee][Mm][Oo][Tt][Ee][Ss]/[Oo][Rr][Ii][Gg][Ii][Nn]/[Mm][Aa][Ii][Nn]) others="$others $new" ;;
+    [Rr][Ee][Ff][Ss]/[Hh][Ee][Aa][Dd][Ss]/[Mm][Aa][Ii][Nn]) set -- "$@" "$new" "$ref" ;;
+  esac
+done
+[ -n "$tip$others$*" ] || exit 0
+
+# within A B: A is B or an ancestor of it, in the real history (a replace ref, a
+# graft or a forged commit-graph could make new work look old).
+within() {
+  case "$1" in *[!0-9a-f]*) return 1 ;; esac # "ref:<name>": main made a symref
+  GIT_GRAFT_FILE=/dev/null git --no-replace-objects -c core.commitGraph=false merge-base --is-ancestor "$1" "$2" 2>/dev/null
+}
+# The ref with exactly this name; rev-parse would fall back to other names.
+value_of() {
+  git show-ref --verify --hash "$1" 2>/dev/null
+}
+
+# A server can have a branch Main beside main. On a case-insensitive filesystem a
+# fetch then writes origin/Main over origin/main (so does a remote named Origin).
+# Refusing that would end every fetch from such a server, so its value is noted
+# instead, and origin/main is not believed while it holds a noted value, until a
+# write under its own name changes it to that value (git gc shows it here
+# unchanged). Every value stays noted, one per line, because packed-refs can bring
+# an older one back. Where Main and main are two files the note changes nothing.
+note="$(git rev-parse --git-common-dir)/not-origin-main"
+now="$(value_of refs/remotes/origin/main)"
+noted() {
+  grep -qxF -e "$1" "$note" 2>/dev/null
+}
+for value in $others; do
+  [ "$value" = "$now" ] || noted "$value" || echo "$value" >>"$note" || exit 1
+done
+if [ -n "$tip" ] && [ "$tip" != "$now" ] && noted "$tip"; then
+  # Now it is the server's main. Through a second file, so that an interrupted
+  # write loses no other value; grep says 1 when none is left, 2 when it failed.
+  grep -vxF -e "$tip" "$note" >"$note.$$"
+  [ "$?" -gt 1 ] || mv -f "$note.$$" "$note"
+  [ -s "$note" ] || rm -f "$note"
+  rm -f "$note.$$"
+fi
+[ "$#" -gt 0 ] || exit 0
+
+doubted=""
+if [ -z "$tip" ]; then
+  tip="$now"
+  [ -n "$tip" ] || exit 0
+  if noted "$tip"; then doubted="$tip" tip=""; fi
+fi
+
+while [ "$#" -gt 0 ]; do
+  new="$1" ref="$2"
+  shift 2
+  within "$new" "$tip" && continue
+  # Already in main: no new work lands. Without this a main that is ahead of the
+  # server could not be wound back, packed (git gc) or leave a stopped rebase.
+  cur="$(value_of "$ref")" && within "$new" "$cur" && continue
+  cat >&2 <<'MSG'
+BLOCKED: local 'main' only moves to a commit that is already on the server.
+  Your own work:  git checkout -b type/short-description, commit there, open a pull request.
+                  This also keeps the files of a merge you resolved, as an ordinary commit.
+  Files in git status from a refused merge, pull, cherry-pick, revert, reset,
+                  switch -C or checkout -B: git stash
+                  This also puts your own uncommitted changes in the stash. What reset --hard overwrote is lost.
+  A rebase, am, cherry-pick or revert that is still running: run it again with --abort.
+                  This drops conflicts you resolved; to keep them, git checkout -b and git commit first.
+  Updating main:  git fetch origin main, then
+                  on main:            git merge --ff-only origin/main
+                  on another branch:  git fetch . origin/main:main
+                  main checked out in another worktree: run that merge there
+MSG
+  # Only the note is in the way: the steps above would not change it.
+  [ -n "$doubted" ] && within "$new" "$doubted" && cat >&2 <<'MSG'
+  If that changes nothing: the server has or had a branch such as Main, which overwrote origin/main here.
+                  Run this, then the steps above again:
+                  git fetch origin refs/heads/main && git update-ref -d refs/remotes/origin/main && git update-ref refs/remotes/origin/main FETCH_HEAD
+MSG
+  exit 1
+done
+exit 0
