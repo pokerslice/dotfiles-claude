@@ -79,7 +79,7 @@ setup() {
   SCRATCH_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/forge-port-projection-scratch-parent.XXXXXX")"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
   SCRATCH_REPO="$SCRATCH_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
-  fx_git clone -q --bare "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git"
+  fixture_bare_clone "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git" fx_git
   fx_git -C "$SCRATCH_REPO" remote set-url origin "$SCRATCH_PARENT/origin.git"
   fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$SCRATCH_PARENT/origin.git"
   FORGE_DIR="$FAKE_HOME/.claude/forge"

@@ -47,7 +47,7 @@ make_scratch_repo() {
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
   # AB#1037: a release is verified against origin, so the clone gets a bare one
   # holding the fixture's tag.
-  fx_git clone -q --bare "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git"
+  fixture_bare_clone "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git" fx_git
   fx_git -C "$SCRATCH_REPO" remote set-url origin "$SCRATCH_PARENT/origin.git"
   fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$SCRATCH_PARENT/origin.git"
 }

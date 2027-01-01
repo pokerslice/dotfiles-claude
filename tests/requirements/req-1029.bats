@@ -77,7 +77,7 @@ setup() {
   # The workspace's origin: a bare repository holding the fixture's branch and
   # both release tags.
   ORIGIN="$PARENT/origin.git"
-  git clone -q --bare "$BATS_FILE_TMPDIR/template" "$ORIGIN"
+  fixture_bare_clone "$BATS_FILE_TMPDIR/template" "$ORIGIN"
   g -C "$WS" remote set-url origin "$ORIGIN"
   # What each release must have projected, read from the tags themselves.
   EXP="$PARENT/expect"
@@ -3360,7 +3360,7 @@ own() {
 # then publishes to it, never to $ORIGIN.
 agent_redirects_clone() {
   AGENT_ORIGIN="$PARENT/agent-origin.git"
-  git clone -q --bare "$ORIGIN" "$AGENT_ORIGIN"
+  fixture_bare_clone "$ORIGIN" "$AGENT_ORIGIN"
   g -C "$WS" remote set-url origin "$AGENT_ORIGIN"
 }
 
@@ -3699,7 +3699,7 @@ refuses() {
 @test "hardening (supporting, proves no scenario): SR-24 --set-origin refuses a '~', a relative path, a file:// URL, an origin in a git checkout or led through one, and a password, and pins nothing" {
   local S u; S="s$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
   mkdir -p "$PARENT/plain"
-  git clone -q --bare "$ORIGIN" "$WS/inside.git"
+  fixture_bare_clone "$ORIGIN" "$WS/inside.git"
   ln -s "$WS/inside.git" "$PARENT/plain/by-link"
   ln -s "$WS/inside.git" "$PARENT/plain/suffixed.git"
   ln -s "$ORIGIN" "$WS/way-out"
@@ -3759,7 +3759,7 @@ refuses() {
   rollout "$REL_A"; [ "$status" -eq 0 ]
   rollout "$REL_B"; [ "$status" -eq 0 ]
   local mirror="$PARENT/mirror.git" args why
-  git clone -q --bare "$ORIGIN" "$mirror"
+  fixture_bare_clone "$ORIGIN" "$mirror"
   record_origin "$REL_A" "$mirror"
   why="was recorded under another origin ($mirror) than the one pinned in the store ($ORIGIN)"
   for args in "--rollback" "--dry-run --rollback"; do
@@ -4058,7 +4058,7 @@ refuses() {
 @test "hardening (supporting, proves no scenario): CR-25 a new pinned origin that does not have the release in effect, or names another commit by it, is not recorded in its manifest" {
   rollout "$REL_A"; [ "$status" -eq 0 ]
   local moved="$PARENT/moved.git" side="$PARENT/side" r="$STORE/releases/$REL_A"
-  git clone -q --bare "$ORIGIN" "$moved"
+  fixture_bare_clone "$ORIGIN" "$moved"
   cp "$r/.release.json" "$PARENT/before.json"
   g -C "$moved" tag -d "$REL_A" >/dev/null
   pin "$moved"
@@ -4417,7 +4417,7 @@ git_was_given() {
   # a local path: '..' after a link is taken from where the link leads, where a
   # reading of the text alone finds nothing
   mkdir -p "$p/else/dir" "$p/a b:c/%2e%2e" "$p/it's"
-  for u in "$p/else/x.git" "$p/a b:c/x.git" "$p/a b:c/%2e%2e/x.git" "$p/it's/x.git"; do git clone -q --bare "$ORIGIN" "$u"; done
+  for u in "$p/else/x.git" "$p/a b:c/x.git" "$p/a b:c/%2e%2e/x.git" "$p/it's/x.git"; do fixture_bare_clone "$ORIGIN" "$u"; done
   ln -s "$p/else/dir" "$p/link"
   ln -s else/x.git "$p/by-link"
   for u in "$ORIGIN" "$ORIGIN/" "$ORIGIN//" "${ORIGIN%.git}" "$p/a b:c/x.git" "$p/a b:c/%2e%2e/x" "$p/it's/x.git" "$p//else/./x.git" "$p/it's/../else/x.git" "$p/link/../x.git" "$p/by-link"; do
@@ -4477,8 +4477,8 @@ git_was_given() {
 @test "hardening (supporting, proves no scenario): R74 the checkout guard and the shared-directory warning of --set-origin follow every '..', '.' and link in a local origin, one that leaves again included" {
   local u at="$PARENT/shared" p="$PARENT/plain"
   mkdir -p "$p/deep" "$p/x" "$at/d" "$PARENT/own/deep"
-  git clone -q --bare "$ORIGIN" "$WS/inside.git"
-  git clone -q --bare "$ORIGIN" "$PARENT/own/o.git"
+  fixture_bare_clone "$ORIGIN" "$WS/inside.git"
+  fixture_bare_clone "$ORIGIN" "$PARENT/own/o.git"
   ln -s "$WS/home" "$p/into"
   ln -s "$WS/home/../../own/o.git" "$p/across"
   for u in "$p/into/../inside.git" "$p/./deep/../../ws/./inside.git" "$WS/home/../../own/o.git" "$p/across" "$p/into/../../own/o.git"; do
@@ -4680,7 +4680,7 @@ SH
 @test "hardening (supporting, proves no scenario): SR-58 --set-origin warns before its question when a local origin, or a directory on the way to it, is writable by group or others, and names it" {
   local mode at="$PARENT/shared"
   mkdir -p "$at/in" "$PARENT/own"
-  git clone -q --bare "$ORIGIN" "$at/in/o.git"
+  fixture_bare_clone "$ORIGIN" "$at/in/o.git"
   ln -s "$at/in/o.git" "$PARENT/own/by-link"
   for mode in 1777 775 757; do
     chmod "$mode" "$at"
@@ -4711,7 +4711,7 @@ SH
 @test "hardening (supporting, proves no scenario): SR-58 R65 a local origin that git reaches in a checkout past a slash at its end, or through a file that names another git directory, is refused" {
   local u
   mkdir -p "$PARENT/plain"
-  git clone -q --bare "$ORIGIN" "$WS/inside.git"
+  fixture_bare_clone "$ORIGIN" "$WS/inside.git"
   ln -s "$WS/inside.git" "$PARENT/plain/suffixed.git"
   printf 'gitdir: %s\n' "$WS/inside.git" > "$PARENT/plain/pointer"
   for u in "$PARENT/plain/suffixed/=>a git checkout ($WS)" "$PARENT/plain/suffixed//=>a git checkout ($WS)" \
@@ -4776,7 +4776,7 @@ closed() {
 @test "hardening (supporting, proves no scenario): CR-43 after a rollout killed at any step of recording a new origin, --check says what to run and changes nothing, and the next run seals the release and records it" {
   rollout "$REL_A"; [ "$status" -eq 0 ]
   local r="$STORE/releases/$REL_A" other="$PARENT/other.git" to="$ORIGIN" step n=0 cmd when pattern
-  git clone -q --bare "$ORIGIN" "$other"
+  fixture_bare_clone "$ORIGIN" "$other"
   for step in "chmod before *u+w*/releases/$REL_A" "chmod after *u+w*/releases/$REL_A" \
               "perl before */.release.json" "perl after */.release.json" \
               "chmod before *a-w*/releases/$REL_A" "chmod after *a-w*/releases/$REL_A"; do
@@ -5696,7 +5696,7 @@ ender() {
   [ ! -e "$STORE/.staging.byhand" ] || fixture_rm_rf "$STORE/.staging.byhand"
   unchanged "a staged copy of the release in effect"
   # the pinned origin is not the recorded one, or there is none
-  git clone -q --bare "$ORIGIN" "$PARENT/mirror.git"
+  fixture_bare_clone "$ORIGIN" "$PARENT/mirror.git"
   fixture_pin_origin "$STORE" "$PARENT/mirror.git"
   in_effect "$PARENT/before"
   by_hand
@@ -5750,7 +5750,7 @@ pasted() {
   cmp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A"
   # the origin moved and was pinned anew: the release in effect is refused by
   # --check, and rolling it out again, from its own copy, records the new one
-  git clone -q --bare "$ORIGIN" "$PARENT/mirror.git"
+  fixture_bare_clone "$ORIGIN" "$PARENT/mirror.git"
   fixture_pin_origin "$STORE" "$PARENT/mirror.git"
   own "$cur" --check
   [ "$status" -eq 1 ]
@@ -5833,7 +5833,7 @@ pasted() {
   assert_artifacts_from "$REL_A"
   [ ! -L "$m" ] && [ "$(jq -r .commit "$m")" = "$(g -C "$WS" rev-parse "$REL_A^{commit}")" ]
   # recorded under another origin, at the same commit: recorded anew under the pin
-  git clone -q --bare "$ORIGIN" "$PARENT/mirror.git"
+  fixture_bare_clone "$ORIGIN" "$PARENT/mirror.git"
   fixture_pin_origin "$STORE" "$PARENT/mirror.git"
   own "$cur" --release "$REL_B"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
