@@ -6,14 +6,14 @@
 # github.sh — GitHub Issues + Projects v2 board adapter.
 #
 # @port-adapter: github
-# @port-contract: 1.1.0
+# @port-contract: 1.2.0
 # @auth-capability: user-session
 # @auth-least-authority: Issues read & write and Projects v2 read & write on the configured repository and project; no admin, no org-wide write, no packages
 # @auth-fallback-var: none
 # @failure-vocabulary: legacy-exit2
 #
 # The block above is this adapter's machine-readable declaration against
-# contract 1.1.0 (docs/board-port.md). It is what identifies this file as an
+# contract 1.2.0 (docs/board-port.md). It is what identifies this file as an
 # adapter to the conformance suite and to validate-config.sh, and it is read
 # WITHOUT sourcing — asking an adapter what authority it provides must not
 # require executing it. `user-session` is the `gh` CLI's logged-in session;
@@ -27,6 +27,7 @@
 #   - state/priority → Project v2 single-select "State" + number "Priority" fields
 #   - hierarchy      → native sub-issues (Epic ⊃ Feature ⊃ Story)
 #   - Satisfies link → the "Satisfies" Project v2 text field (Story → Requirement)
+#   - order link     → native issue dependencies (blocked by / blocking)
 #   - tags           → labels (agent-ready / blocked / needs-design)
 #
 # A work-item ID is the **issue number** (per GITHUB_REPO). Field reads/writes
@@ -75,6 +76,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sanitize-untrusted-text.sh
 # then names the CALLER's variable of that name, deleting the caller's file, and
 # it replaces the caller's own RETURN trap (AB#989). Self-clearing, it runs
 # once, in its own function, on bash 3.2 and 5.
+# A function with such a trap does not end in a bare gh call: port.sh, when
+# executed, runs under set -e, which ends the shell on a failure before the trap
+# runs. It returns the status itself instead ("|| return $?").
 
 # Resolved once per run: LIVE or DRY-RUN (the WRITE mode)
 _GH_MODE=""
@@ -131,11 +135,11 @@ _gh_require_read_auth() {
 # Anything else is FAILED (exit 2) BEFORE any gh/transport call: the id reaches
 # `gh api graphql -F n=<id>`, where a value starting with `@` makes gh read a FILE and
 # a leading `-` can be taken for a flag. Reject, never "clean up" and use. The id is
-# untrusted, so it is flattened before it is echoed.
+# untrusted, so it is shown only through _gh_shown.
 _gh_require_numeric_id() {
   case "${1-}" in
     ''|*[!0-9]*)
-      echo "  ERROR: $2 — work item id must be a plain integer (digits only), got '$(sanitize_untrusted_text "${1-}")'; refusing before any request" >&2
+      echo "  ERROR: $2 — work item id must be a plain integer (digits only), got $(_gh_quoted "$(_gh_shown "${1-}")"); refusing before any request" >&2
       return 2 ;;
   esac
   return 0
@@ -152,7 +156,16 @@ _gh_check_config() {
   _gh_resolve_auth
 }
 
-# _gh_gql — run a GraphQL query/mutation. Classifies "not found" as skip(1).
+# _gh_show_err <file> — what gh wrote to stderr, on one indented line. GitHub
+# sends that text, so it goes through _gh_shown (NUL bytes go first: bash cannot
+# hold them).
+_gh_show_err() {
+  echo "    $(_gh_shown "$(LC_ALL=C tr -d '\000' <"$1")")" >&2
+}
+
+# _gh_gql — run a GraphQL query/mutation. Classifies "not found" as skip(1), but
+# not when the answer holds the issue or node that was read: then the error is
+# about something in it, and the read is FAILED (2).
 # Usage: _gh_gql <output_file> <context> -f query='...' [-f/-F var=val ...]
 _gh_gql() {
   local out_file="$1" context="$2"; shift 2
@@ -160,12 +173,13 @@ _gh_gql() {
   if gh api graphql "$@" >"$out_file" 2>"$err_file"; then
     rm -f "$err_file"; return 0
   fi
-  if grep -qiE "could not resolve to|NOT_FOUND|Could not resolve a node" "$err_file"; then
+  if grep -qiE "could not resolve to|NOT_FOUND|Could not resolve a node" "$err_file" \
+    && ! jq -es 'any(.[]; .data.repository.issue // .data.node | type == "object")' "$out_file" >/dev/null 2>&1; then
     echo "  WARN: $context — not found, skipping" >&2
     rm -f "$err_file"; return 1
   fi
   echo "  ERROR: $context — GraphQL call failed:" >&2
-  sed 's/^/    /' "$err_file" >&2
+  _gh_show_err "$err_file"
   rm -f "$err_file"; return 2
 }
 
@@ -199,7 +213,23 @@ _gh_load_state_opts() {
   _GH_STATE_OPT_LOADED=1
 }
 
-# _gh_issue_node — issue number -> issue node id (skip 1 if missing)
+# _GH_JQ_ANSWER — jq (run with -s): the parts of an answer an adapter may act on.
+# Each is an error, never null or empty, when the answer does not hold it, so an
+# empty or malformed answer cannot read as "none".
+#   one        the answer, when it is exactly one JSON document
+#   node_id    the id of a node, a string without whitespace
+#   listed     a list with its nodes and its totalCount
+#   whole      the ids in a list that holds as many nodes as it counts, none of
+#              them null (a link whose other issue the token may not see)
+_GH_JQ_ANSWER='
+  def one: if length == 1 then .[0] else error("not one document") end;
+  def node_id: if type == "object" and (.id | type) == "string" and (.id | test("\\A\\S+\\z")) then .id else error("no node id") end;
+  def listed: if type == "object" and (.nodes | type) == "array" and (.totalCount | type) == "number" then . else error("not a list") end;
+  def whole: listed | if .totalCount == (.nodes | length) then [.nodes[] | node_id] else error("not a whole list") end;
+'
+
+# _gh_issue_node — issue number -> issue node id (skip 1 if missing). A missing
+# issue is GitHub's NOT_FOUND error; an answer without an issue is FAILED.
 _gh_issue_node() {
   local num="$1" f rc=0
   f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
@@ -207,9 +237,9 @@ _gh_issue_node() {
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  local id; id="$(jq -r '.data.repository.issue.id // empty' "$f")"
-  [ -z "$id" ] && { echo "  WARN: issue #$num not found" >&2; return 1; }
-  echo "$id"
+  if ! jq -ers "$_GH_JQ_ANSWER"'one | .data.repository.issue | node_id' "$f" 2>/dev/null; then
+    echo "  ERROR: lookup issue #$num — the answer is not one issue with an id" >&2; return 2
+  fi
 }
 
 # _gh_item_id — issue number -> Project v2 item id, adding it to the project if absent
@@ -220,8 +250,10 @@ _gh_item_id() {
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id projectItems(first:20){nodes{id project{id}}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  local issue_node; issue_node="$(jq -r '.data.repository.issue.id // empty' "$f")"
-  [ -z "$issue_node" ] && { echo "  WARN: issue #$num not found" >&2; return 1; }
+  local issue_node
+  if ! issue_node="$(jq -ers "$_GH_JQ_ANSWER"'one | .data.repository.issue | node_id' "$f" 2>/dev/null)"; then
+    echo "  ERROR: resolve project item for #$num — the answer is not one issue with an id" >&2; return 2
+  fi
   local item; item="$(jq -r --arg p "$GITHUB_PROJECT_ID" '.data.repository.issue.projectItems.nodes[]? | select(.project.id==$p) | .id' "$f" | head -n1)"
   if [ -z "$item" ]; then
     local af; af="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"
@@ -238,13 +270,13 @@ _gh_set_text() {  # <item_id> <field_id> <value>
   local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "set text field" \
     -f query='mutation($p:ID!,$i:ID!,$f:ID!,$v:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{text:$v}}){projectV2Item{id}}}' \
-    -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$2" -f v="$3"
+    -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$2" -f v="$3" || return $?
 }
 _gh_set_number() {  # <item_id> <field_id> <number>
   local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "set number field" \
     -f query='mutation($p:ID!,$i:ID!,$f:ID!,$v:Float!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{number:$v}}){projectV2Item{id}}}' \
-    -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$2" -F v="$3"
+    -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$2" -F v="$3" || return $?
 }
 _gh_set_state() {  # <item_id> <state_name>
   _gh_load_state_opts || return 2
@@ -253,7 +285,7 @@ _gh_set_state() {  # <item_id> <state_name>
   local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "set State=$2" \
     -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$o}}){projectV2Item{id}}}' \
-    -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$GH_FIELD_STATE_ID" -f o="$oid"
+    -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$GH_FIELD_STATE_ID" -f o="$oid" || return $?
 }
 
 # _gh_apply_field — map a port "Key=Value" field onto the right Project v2 field
@@ -401,53 +433,192 @@ _adapter_update_item() {
   return 0
 }
 
+# _gh_lower <text> — <text> in ASCII lower case, whole. Via tr, not a bash-4
+# case-modification parameter expansion, which is a "bad substitution" on bash
+# 3.2 (AB#622); this keeps link_items working on stock macOS /bin/bash, not
+# merely sourceable. Under LC_ALL=C, because in a UTF-8 locale macOS tr stops at
+# a malformed byte after printing what came before it, so "parent<0xFF>..." would
+# read as parent. The '.' keeps a trailing newline until $(...) is done; the
+# caller compares with it ("parent."), so no spelling loses its end.
+_gh_lower() { printf '%s.' "${1-}" | LC_ALL=C tr '[:upper:]' '[:lower:]'; }
+
+# _gh_blockers <output_file> <context> <n=issue number | i=node id> — an issue's
+# node id, then the node id of every issue it is blocked by, one per line.
+# Exit: 0 the whole list, 1 issue not found, 2 error, and nothing printed: also
+# for an answer that is not one issue with its whole list (_GH_JQ_ANSWER).
+_gh_blockers() {
+  local list='id blockedBy(first:100){totalCount nodes{id}}'
+  case "$3" in
+    n=*) _gh_gql "$1" "$2" \
+           -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){'"$list"'}}}' \
+           -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F "$3" || return $? ;;
+    *)   _gh_gql "$1" "$2" -f query='query($i:ID!){node(id:$i){... on Issue{'"$list"'}}}' -f "$3" || return $? ;;
+  esac
+  if ! jq -rs "$_GH_JQ_ANSWER"'one | .data | (.repository.issue // .node) | [node_id] + (.blockedBy | whole) | .[]' "$1" 2>/dev/null; then
+    echo "  ERROR: $2 — the answer is not one issue with the whole list of the issues that come before it" >&2
+    return 2
+  fi
+}
+
+# _gh_link_order <from> <to> <Predecessor|Successor> — record that one issue
+# lands before the other, as GitHub's own issue dependency: the later issue is
+# "blocked by" the earlier one (mutation addBlockedBy). from and to are issue
+# numbers as _gh_canon_id prints them. Idempotent: the later issue's blockers are
+# read first.
+# GitHub documents no refusal of a circular order, so it is looked for here: from
+# the earlier issue, follow what each issue is blocked by; reaching the later one
+# means the new link would close a circle. That way round, because what an issue
+# is blocked by is set on it, but what it blocks is set on the other issues,
+# which may be anyone's.
+# One read per issue passed, none twice, and past 200 the call gives up as FAILED
+# rather than write unchecked; so does a list that is not whole. Best-effort like
+# every write here: GitHub has no conditional write, so a link another runner
+# adds between the reads and the write is not seen.
+# Exit: 0 recorded, 1 skip (an issue not found), 2 error — nothing written,
+# unless the write itself failed: then its outcome is unknown.
+_gh_link_order() {
+  local first="$1" second="$2" type="$3" at="link_items #$1 -> #$2 ($3)"
+  if [ "$first" = "$second" ]; then
+    echo "  ERROR: $at — an issue cannot be ordered before or after itself; refusing before any request" >&2
+    return 2
+  fi
+  if [ "$type" = Successor ]; then first="$2"; second="$1"; fi
+  _gh_check_config || return 2
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would record that #$first lands before #$second ($type)"
+    return 0
+  fi
+
+  local f answer first_node second_node todo
+  f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")" || { echo "  ERROR: link_items: cannot allocate temp file" >&2; return 2; }
+  trap 'rm -f "${f:-}"; trap - RETURN' RETURN
+  answer="$(_gh_blockers "$f" "read the order of #$first" n="$first")" || return $?
+  first_node="${answer%%$'\n'*}"
+  todo="${answer#"$first_node"}"; todo="${todo#$'\n'}"
+  answer="$(_gh_blockers "$f" "read the order of #$second" n="$second")" || return $?
+  second_node="${answer%%$'\n'*}"
+  case "${answer#"$second_node"}"$'\n' in
+    *$'\n'"$first_node"$'\n'*)
+      echo "  INFO: $at already exists; nothing to write" >&2
+      return 0 ;;
+  esac
+
+  local seen=" " cur more n=0
+  while [ -n "$todo" ]; do
+    cur="${todo%%$'\n'*}"
+    case "$todo" in *$'\n'*) todo="${todo#*$'\n'}" ;; *) todo="" ;; esac
+    if [ "$cur" = "$second_node" ]; then
+      echo "  ERROR: $at — #$first already comes after #$second, so this would close a circle; nothing written" >&2
+      return 2
+    fi
+    case "$seen" in *" $cur "*) continue ;; esac
+    seen="$seen$cur "; n=$((n + 1))
+    if [ "$n" -gt 200 ]; then
+      echo "  ERROR: $at — more than 200 issues come before #$first, so a circle cannot be ruled out; nothing written" >&2
+      return 2
+    fi
+    if ! more="$(_gh_blockers "$f" "follow the order back from #$first" i="$cur")"; then
+      echo "  ERROR: $at — what comes before #$first could not be read, so a circle cannot be ruled out; nothing written" >&2
+      return 2
+    fi
+    more="${more#"${more%%$'\n'*}"}"; more="${more#$'\n'}"
+    todo="$todo${todo:+${more:+$'\n'}}$more"
+  done
+
+  _gh_write "$f" "$at" .data.addBlockedBy.issue.number "$second" \
+    -f query='mutation($i:ID!,$b:ID!){addBlockedBy(input:{issueId:$i,blockingIssueId:$b}){issue{number}}}' \
+    -f i="$second_node" -f b="$first_node" || return $?
+}
+
+# _gh_write <output_file> <what> <jq path> <json value> -f query=... — _gh_gql for
+# a mutation of link_items or unlink_items. It is done (0) only when the answer
+# is one document that names what was changed: <jq path> is <json value>.
+# GitHub's schema lets the issue or item there be null even after a write that
+# worked. That cannot be told from a lost answer, so it is FAILED too.
+# Exit: 0 done, 1 not found and no payload in the answer, 2 anything else, with
+# the outcome called unknown: GitHub may have refused the write, or done it.
+_gh_write() {
+  local file="$1" what="$2" path="$3" value="$4" rc=0; shift 4
+  _gh_gql "$file" "$what" "$@" || rc=$?
+  case "$rc" in
+    0) jq -es --argjson v "$value" "$_GH_JQ_ANSWER""one | $path == \$v" "$file" >/dev/null 2>&1 \
+         || { echo "  ERROR: $what — GitHub's answer does not name what was changed" >&2; rc=2; } ;;
+    1) ! jq -es 'any(.[].data[]?; . != null)' "$file" >/dev/null 2>&1 || rc=2 ;;
+  esac
+  [ "$rc" -ne 2 ] || echo "  ERROR: $what — the write was not confirmed (see above). Unless GitHub refused it, its outcome is unknown: read the relations again before retrying." >&2
+  return "$rc"
+}
+
 # _adapter_link_items <from_id> <to_id> <link_type>
 # Parent (from parent-of to) / Child (from child-of to) → sub-issues.
 # Satisfies (from satisfies to) → from's Satisfies field. Related → cross-ref comment.
+# Predecessor (from lands before to) / Successor (from lands after to) → issue
+# dependencies, see _gh_link_order.
 # Exit: 0 success, 1 skip (404), 2 error.
 _adapter_link_items() {
+  _gh_require_numeric_id "${1-}" "link_items (from_id)" || return 2
+  _gh_require_numeric_id "${2-}" "link_items (to_id)" || return 2
+  local from to type
+  from="$(_gh_canon_id "$1")"
+  to="$(_gh_canon_id "$2")"
+  case "$(_gh_lower "${3-}")" in
+    predecessor.) _gh_link_order "$from" "$to" Predecessor; return ;;
+    successor.)   _gh_link_order "$from" "$to" Successor; return ;;
+    parent.)      type=Parent ;;
+    child.)       type=Child ;;
+    satisfies.)   type=Satisfies ;;
+    related.)     type=Related ;;
+    *) echo "Error: unsupported link type: $(_gh_quoted "$(_gh_shown "${3-}")")" >&2; return 2 ;;
+  esac
   _gh_check_config || return 2
-  local from="$1" to="$2" type="$3"
 
   if [ "$_GH_MODE" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would link #$from -> #$to ($type)"; return 0
   fi
 
-  # Lowercase via tr, not a bash-4 case-modification parameter expansion, which
-  # is a "bad substitution" on bash 3.2 (AB#622); this keeps link_items working
-  # on stock macOS /bin/bash, not merely sourceable.
-  local type_lc; type_lc="$(printf '%s' "$type" | tr '[:upper:]' '[:lower:]')"
-  case "$type_lc" in
-    parent|child)
+  case "$type" in
+    Parent|Child)
       # sub-issue parent is the "from" for Parent, the "to" for Child
       local parent_num child_num
-      if [ "$type_lc" = "parent" ]; then parent_num="$from"; child_num="$to"; else parent_num="$to"; child_num="$from"; fi
+      if [ "$type" = Parent ]; then parent_num="$from"; child_num="$to"; else parent_num="$to"; child_num="$from"; fi
       local pnode cnode rc=0
       pnode="$(_gh_issue_node "$parent_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
       cnode="$(_gh_issue_node "$child_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
       local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
-      _gh_gql "$f" "add sub-issue #$child_num under #$parent_num" \
+      _gh_write "$f" "link_items #$from -> #$to ($type)" .data.addSubIssue.issue.number "$parent_num" \
         -f query='mutation($p:ID!,$c:ID!){addSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}' \
-        -f p="$pnode" -f c="$cnode"
+        -f p="$pnode" -f c="$cnode" || return $?
       ;;
-    satisfies)
+    Satisfies)
       # Record on the "from" (Story) item's Satisfies field; append if present.
+      # The text is read from the very item that is written, and a read that is
+      # not that item with its text (null: empty) is FAILED: taken as empty, the
+      # references already there would be overwritten. It is read by name but
+      # written by id, and another name answers null too: so the field with that
+      # id must have the name.
       local item rc=0; item="$(_gh_item_id "$from")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
       local cur f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
-      _gh_gql "$f" "read Satisfies for #$from" \
-        -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){projectItems(first:20){nodes{fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
-        -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$from" || true
-      cur="$(jq -r '[.data.repository.issue.projectItems.nodes[]?.fieldValueByName?.text // empty] | first // ""' "$f" 2>/dev/null || echo "")"
+      if ! _gh_gql "$f" "read Satisfies for #$from" \
+          -f query='query($i:ID!,$f:ID!){node(id:$i){... on ProjectV2Item{id fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}} field:node(id:$f){... on ProjectV2Field{name}}}' \
+          -f i="$item" -f f="${GH_FIELD_SATISFIES_ID:-}" \
+        || ! cur="$(jq -rs --arg i "$item" "$_GH_JQ_ANSWER"'one | .data
+            | if .field.name == "Satisfies" then .node else error("not the field that is written") end
+            | if node_id == $i and has("fieldValueByName") then .fieldValueByName else error("not the item") end
+            | if . == null then "" elif has("text") then (.text // "") else error("not a text") end
+            | if type == "string" then . else error("not a text") end' "$f" 2>/dev/null)"; then
+        echo "  ERROR: link_items #$from -> #$to (Satisfies) — could not read what the Satisfies field holds (the field with the id GH_FIELD_SATISFIES_ID must be a text field named Satisfies); nothing written" >&2
+        return 2
+      fi
       local ref="#$to"
       if [ -n "$cur" ] && ! printf '%s' "$cur" | grep -qw "$ref"; then ref="$cur $ref"; elif [ -n "$cur" ]; then ref="$cur"; fi
-      _gh_set_text "$item" "$GH_FIELD_SATISFIES_ID" "$ref"
+      _gh_write "$f" "link_items #$from -> #$to (Satisfies)" .data.updateProjectV2ItemFieldValue.projectV2Item.id "$(_gh_quoted "$item")" \
+        -f query='mutation($p:ID!,$i:ID!,$f:ID!,$v:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{text:$v}}){projectV2Item{id}}}' \
+        -f p="$GITHUB_PROJECT_ID" -f i="$item" -f f="$GH_FIELD_SATISFIES_ID" -f v="$ref" || return $?
       ;;
-    related)
+    Related)
       gh issue comment "$from" --repo "$GITHUB_OWNER/$GITHUB_REPO" --body "Related to #$to" >/dev/null 2>&1 \
         || { echo "  ERROR: could not add related cross-ref #$from -> #$to" >&2; return 2; }
       ;;
-    *)
-      echo "Error: unsupported link type: $type" >&2; return 2 ;;
   esac
 }
 
@@ -488,7 +659,7 @@ _adapter_get_comments() {
       return 1
     fi
     echo "  ERROR: get_comments #$num — gh call failed:" >&2
-    sed 's/^/    /' "$ef" >&2
+    _gh_show_err "$ef"
     return 2
   fi
   jq empty "$rf" 2>/dev/null || { echo "  ERROR: get_comments #$num — response is not valid JSON" >&2; return 2; }
@@ -675,35 +846,57 @@ _adapter_get_item() {
         body: $i.body }' "$f"
 }
 
-# _adapter_get_relations <id> — parent + sub-issues + Satisfies, as a JSON array.
+# _adapter_get_relations <id> — parent + sub-issues + issue dependencies +
+# Satisfies, as a JSON array of {type, number}: type is what issue <number> is to
+# THIS one ("Predecessor": <number> lands first). Only the Satisfies text is held
+# by the Project; an issue outside it has none, and is answered all the same.
 # A parent or sub-issue can be in another repository, and a Satisfies text can
-# name `owner/repo#N`; a number is an issue in GITHUB_REPO, so only this
-# repository's (case-insensitive owner/name, a bare `#N` is this repository's)
-# are answered — another repository's #N is never read back as this one's.
-# Exit: 0 success, 1 skip (404), 2 error.
+# name `owner/repo#N`; a number is an issue in this repository, so only its
+# (case-insensitive owner/name, a bare `#N` is this repository's) are answered —
+# another repository's #N is never read back as this one's. This repository is
+# the one GitHub says the issue is in: after a rename that is no longer the name
+# in GITHUB_OWNER/GITHUB_REPO, which only a Satisfies text may still use.
+# An order link to an issue elsewhere, or one GitHub answers as null, is
+# answered with "number": null, and so is a list with fewer issues than it
+# counts: left out, this issue would look free to start.
+# Exit: 0 success, 1 skip (404), 2 error — an answer without the issue, its
+# repository or its two order lists included.
 _adapter_get_relations() {
   _gh_require_numeric_id "${1-}" "get_relations" || return 2
   _gh_check_config || return 2
   local num="$1"
   _gh_require_read_auth || return 2
-  local f rc=0; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
+  local f relations; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
+  # DEFERRED: AB#1177 — only the first 50 sub-issues are read.
   _gh_gql "$f" "get relations for #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
+      repository{nameWithOwner}
       parent{number repository{nameWithOwner}}
       subIssues(first:50){nodes{number repository{nameWithOwner}}}
+      blockedBy(first:100){totalCount nodes{number repository{nameWithOwner}}}
+      blocking(first:100){totalCount nodes{number repository{nameWithOwner}}}
       projectItems(first:20){nodes{project{id} sa: fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
-    -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
-  [ "$rc" -ne 0 ] && return "$rc"
-  jq --arg p "$GITHUB_PROJECT_ID" --arg r "$GITHUB_OWNER/$GITHUB_REPO" '
-    ($r | ascii_downcase) as $r
-    | def lc: if type == "string" then ascii_downcase else null end;
-      def mine: (.repository.nameWithOwner | lc) == $r;
-    .data.repository.issue as $i
-    | ($i.projectItems.nodes[]? | select(.project.id==$p)) as $pi
-    | ( ( if $i.parent and ($i.parent | mine) then [{type:"Parent", number:$i.parent.number}] else [] end )
+    -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || return $?
+  if ! relations="$(jq -s --arg p "$GITHUB_PROJECT_ID" --arg r "$GITHUB_OWNER/$GITHUB_REPO" "$_GH_JQ_ANSWER"'
+      def lc: if type == "string" then ascii_downcase else null end;
+      one | .data.repository.issue as $i
+      | ($i.repository.nameWithOwner | lc // error("no repository")) as $here
+      | def mine: (.repository.nameWithOwner | lc) == $here;
+        def ours: . == null or (lc as $n | $n == $here or $n == ($r | lc));
+        def order($t): listed
+          | (.nodes[] | {type:$t, number:(if mine then .number else null end)}),
+            (if .totalCount == (.nodes | length) then empty else {type:$t, number:null} end);
+      ( if $i.parent and ($i.parent | mine) then [{type:"Parent", number:$i.parent.number}] else [] end )
       + [ $i.subIssues.nodes[]? | select(mine) | {type:"Child", number:.number} ]
-      + ( ($pi.sa.text // "") | [ scan("(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([0-9]+)") ]
-          | map(select(.[0] == null or (.[0] | lc) == $r) | {type:"Satisfies", number:(.[1]|tonumber)}) ) )' "$f"
+      + [ $i.blockedBy | order("Predecessor") ]
+      + [ $i.blocking | order("Successor") ]
+      + ( [ $i.projectItems.nodes[]? | select(.project.id == $p) | .sa.text // empty ] | first // ""
+          | [ scan("(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([0-9]+)") ]
+          | map(select(.[0] | ours) | {type:"Satisfies", number:(.[1]|tonumber)}) )' "$f" 2>/dev/null)"; then
+    echo "  ERROR: get relations for #$num — the answer is not an issue with its order links; refusing to report a relation set" >&2
+    return 2
+  fi
+  printf '%s\n' "$relations"
 }
 
 # _adapter_list_items <wit> [state] — enumerate existing items of a type (optionally
@@ -886,9 +1079,10 @@ _adapter_remove_tag() {
   return 2
 }
 
-# _adapter_unlink_items <from_id> <to_id> <Parent|Related> — remove one link
-# (AB#989). Parent (from is the parent of to) removes the native sub-issue
-# relation. Related is UNSUPPORTED here (exit 2): link_items records it as a
+# _adapter_unlink_items <from_id> <to_id> <Parent|Related|Predecessor|Successor>
+# — remove one link (AB#989). Parent (from is the parent of to) removes the
+# native sub-issue relation, Predecessor and Successor the issue dependency that
+# link_items makes. Related is UNSUPPORTED here (exit 2): link_items records it as a
 # cross-reference comment, and there is no link to remove — the caller decides
 # whether to proceed without it.
 # Exit: 0 removed, 1 skip (no such link, or an issue not found), 2 error or
@@ -903,56 +1097,79 @@ _adapter_unlink_items() {
   fi
   # Numbers without leading zeros: from is compared with the parent's number,
   # where "09" would never equal 9.
-  local from to type="$3" type_lc
+  local from to type="$3"
   from="$(_gh_canon_id "$1")"
   to="$(_gh_canon_id "$2")"
-  # Lowercase via tr, as link_items does: this adapter stays usable on bash 3.2 (AB#622).
-  type_lc="$(printf '%s' "$type" | tr '[:upper:]' '[:lower:]')"
+  # Both kinds hang off one issue that is read (#to), and name another (#from):
+  # the sub-issue and its parent, or the later issue and one it is blocked by.
+  # So Successor(a,b) is read as Predecessor(b,a). $sel selects the others.
+  # $wrote is the mutation, $changed the issue its answer names.
+  local sel other='id number repository{nameWithOwner}' mutation wrote changed what type_lc
+  type_lc="$(_gh_lower "$type")"
   case "$type_lc" in
-    parent) ;;
-    related)
+    parent.)
+      type=Parent sel="parent{$other}" what="a sub-issue of" wrote=removeSubIssue changed="$from"
+      mutation='mutation($p:ID!,$c:ID!){removeSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}' ;;
+    predecessor.|successor.)
+      type=Predecessor sel="blockedBy(first:100){totalCount nodes{$other}}" what="blocked by" wrote=removeBlockedBy
+      mutation='mutation($p:ID!,$c:ID!){removeBlockedBy(input:{issueId:$c,blockingIssueId:$p}){issue{number}}}'
+      if [ "$type_lc" = successor. ]; then local swap="$from"; from="$to"; to="$swap"; fi
+      changed="$to" ;;
+    related.)
       echo "  UNSUPPORTED: unlink_items Related is not supported on the github adapter — a Related link there is a cross-reference comment, not a relation that can be removed" >&2
       return 2 ;;
     *)
-      echo "  ERROR: unlink_items — unknown link type $(_gh_quoted "$(_gh_shown "$type")") (Parent|Related)" >&2
+      echo "  ERROR: unlink_items — unknown link type $(_gh_quoted "$(_gh_shown "$type")") (Parent|Related|Predecessor|Successor)" >&2
       return 2 ;;
   esac
   _gh_check_config || return 2
 
   if [ "$_GH_MODE" = "DRY-RUN" ]; then
-    echo "  [DRY-RUN] Would remove sub-issue #$to from #$from (Parent)"
+    if [ "$type" = Parent ]; then
+      echo "  [DRY-RUN] Would remove sub-issue #$to from #$from (Parent)"
+    else
+      echo "  [DRY-RUN] Would remove the order link: #$from lands before #$to (Predecessor)"
+    fi
     return 0
   fi
 
-  # The link exists when #to's parent is #from in this repository.
+  # The link exists when #from in #to's own repository is #to's parent, or is one
+  # of the issues #to is blocked by. (Its own: board.env can hold a name from
+  # before a rename.)
   local f rc=0
   f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")" || { echo "  ERROR: unlink_items: cannot allocate temp file" >&2; return 2; }
   trap 'rm -f "${f:-}"; trap - RETURN' RETURN
-  _gh_gql "$f" "read parent of #$to" \
-    -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id parent{id number repository{nameWithOwner}}}}}' \
+  _gh_gql "$f" "read the $type link of #$to" \
+    -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id repository{nameWithOwner} '"$sel"'}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$to" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
   # One verdict object: an empty or malformed answer is FAILED, never "no link".
   # A missing issue is NOT_FOUND, which _gh_gql has already returned as 1; a
   # successful answer without an issue object in it ({}, "data": null, a null
-  # repository or issue) is malformed — FAILED too. The parent's number is
-  # compared as a number.
+  # repository or issue, no list of blocking issues) is malformed — FAILED too.
+  # The number is compared as a number. A link found in a list that is not whole
+  # is there; one not found in it may be what is missing.
   local verdict
-  if ! verdict="$(jq -c --arg p "$from" --arg r "$GITHUB_OWNER/$GITHUB_REPO" '
-      .data.repository.issue as $i
-      | if ($i | type) != "object" or ($i.id | type) != "string" then error("not an issue")
-        elif ($i.parent | type) == "object"
-             and ($i.parent.number | type) == "number"
-             and $i.parent.number == ($p | tonumber)
-             and ($i.parent.id | type) == "string"
-             and (($i.parent.repository.nameWithOwner // "") | ascii_downcase) == ($r | ascii_downcase)
-        then {linked: true, p: $i.parent.id, c: $i.id}
-        else {linked: false} end' "$f" 2>/dev/null)" || [ -z "$verdict" ]; then
-    echo "  ERROR: unlink_items #$from -> #$to — the answer is not an issue with a parent; refusing to write" >&2
+  if ! verdict="$(jq -cs --arg p "$from" --arg k "$type" "$_GH_JQ_ANSWER"'
+      one | .data.repository.issue as $i | ($i | node_id) as $c
+      | ($i.repository.nameWithOwner | ascii_downcase) as $here
+      | [ (if $k == "Parent" then $i.parent else ($i.blockedBy | listed | .nodes[]) end)
+          | select(type == "object"
+             and (.number | type) == "number"
+             and .number == ($p | tonumber)
+             and (.id | type) == "string"
+             and ((.repository.nameWithOwner // "") | ascii_downcase) == $here) ]
+      | if length > 0 then {linked: true, p: .[0].id, c: $c}
+        else {linked: false, whole: ($k == "Parent" or (try ($i.blockedBy | whole | true) catch false))} end' "$f" 2>/dev/null)"; then
+    echo "  ERROR: unlink_items #$from -> #$to — the answer is not an issue with its $type links; refusing to write" >&2
     return 2
   fi
   if [ "$(printf '%s' "$verdict" | jq -r '.linked')" != "true" ]; then
-    echo "  INFO: unlink_items — #$to is not a sub-issue of #$from; nothing to remove" >&2
+    if [ "$(printf '%s' "$verdict" | jq -r '.whole')" != "true" ]; then
+      echo "  ERROR: unlink_items — #$from is not among the issues that GitHub shows, but not every issue that comes before #$to is shown; nothing removed" >&2
+      return 2
+    fi
+    echo "  INFO: unlink_items — #$to is not $what #$from; nothing to remove" >&2
     return 1
   fi
   local pnode cnode
@@ -960,9 +1177,6 @@ _adapter_unlink_items() {
   cnode="$(printf '%s' "$verdict" | jq -r '.c')"
   # The mutation's answer reuses $f (the read is consumed), so the one RETURN
   # trap above covers every temp file this function makes.
-  rc=0
-  _gh_gql "$f" "remove sub-issue #$to from #$from" \
-    -f query='mutation($p:ID!,$c:ID!){removeSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}' \
-    -f p="$pnode" -f c="$cnode" || rc=$?
-  return "$rc"
+  _gh_write "$f" "unlink_items #$from -> #$to ($type)" ".data.$wrote.issue.number" "$changed" \
+    -f query="$mutation" -f p="$pnode" -f c="$cnode" || return $?
 }

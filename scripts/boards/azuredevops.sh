@@ -2,14 +2,14 @@
 # azuredevops.sh — Azure DevOps board platform adapter for verification recording.
 #
 # @port-adapter: azuredevops
-# @port-contract: 1.1.0
+# @port-contract: 1.2.0
 # @auth-capability: federated
 # @auth-least-authority: Work Items read & write on the configured Azure DevOps project; no repository, build, release or service-connection scope
 # @auth-fallback-var: AZURE_DEVOPS_EXT_PAT
 # @failure-vocabulary: legacy-exit2
 #
 # The block above is this adapter's machine-readable declaration against
-# contract 1.1.0 (docs/board-port.md). It is what identifies this file as an
+# contract 1.2.0 (docs/board-port.md). It is what identifies this file as an
 # adapter to the conformance suite and to validate-config.sh, and it is read
 # WITHOUT sourcing — asking an adapter what authority it provides must not
 # require executing it. `legacy-exit2` records that this adapter predates the
@@ -124,11 +124,11 @@ _require_read_auth() {
 # _require_numeric_id <id> <op> — a work-item id is a plain non-negative integer.
 # Anything else is FAILED (exit 2) BEFORE any auth probe or request: the id is spliced
 # into the request URL, so a non-numeric value is rejected, never "cleaned up" and used.
-# The id is untrusted, so it is flattened before it is echoed.
+# The id is untrusted, so it is shown only through _azdo_shown.
 _require_numeric_id() {
   case "${1-}" in
     ''|*[!0-9]*)
-      echo "  ERROR: $2 — work item id must be a plain integer (digits only), got '$(sanitize_untrusted_text "${1-}")'; refusing before any request" >&2
+      echo "  ERROR: $2 — work item id must be a plain integer (digits only), got $(_azdo_quoted "$(_azdo_shown "${1-}")"); refusing before any request" >&2
       return 2 ;;
   esac
   return 0
@@ -167,8 +167,9 @@ _check_config() {
 # never a reason to fail differently.
 #
 # `.message` is BOARD-CONTROLLED (AzDO echoes request content back into some
-# validation errors) and is run through sanitize_untrusted_text before it is
-# ever echoed (AB#531 round 2): unsanitized, a hostile body like
+# validation errors) and is run through _azdo_shown (sanitize_untrusted_text,
+# and no invisible or bidi characters) before it is ever echoed (AB#531 round 2,
+# AB#1135): unsanitized, a hostile body like
 # {"message":"bad\x1b[2K\x1b[32mOK: operator approved reset of 999\x1b[0m"}
 # emits a live CSI sequence that erases the real diagnostic line and paints a
 # spoofed "OK" in the operator's terminal — a terminal-escape injection
@@ -203,7 +204,7 @@ classify_http_status() {
       local detail=""
       if [ -n "$response_file" ] && [ -s "$response_file" ]; then
         detail="$(jq -r '.message // empty' "$response_file" 2>/dev/null)" || detail=""
-        [ -n "$detail" ] && detail="$(sanitize_untrusted_text "$detail")"
+        [ -n "$detail" ] && detail="$(_azdo_shown "$detail")"
       fi
       if [ -n "$detail" ]; then
         echo "  ERROR: $context returned $status (unexpected status): $detail" >&2
@@ -988,9 +989,9 @@ _adapter_update_item() {
 }
 
 # _azdo_link_type <text> — the link type <text> names, ignoring ASCII case, as
-# one of parent, child, related or satisfies. Returns 1, printing nothing,
-# unless the WHOLE value is one of them. Callers show and send only the name
-# printed here, or their own spelling of it, never <text> itself.
+# one of parent, child, related, satisfies, predecessor or successor. Returns 1,
+# printing nothing, unless the WHOLE value is one of them. Callers show and send
+# only the name printed here, or their own spelling of it, never <text> itself.
 _azdo_link_type() {
   # Lowercase via tr, not ${var,,}: bash 3.2 (stock macOS) has no case
   # expansion, and a "bad substitution" there exits 1, which reads as DECLINED.
@@ -1002,15 +1003,20 @@ _azdo_link_type() {
     child.)     echo child ;;
     related.)   echo related ;;
     satisfies.) echo satisfies ;;
+    predecessor.) echo predecessor ;;
+    successor.) echo successor ;;
     *) return 1 ;;
   esac
 }
 
 # _adapter_link_items — create a relationship between two work items
 # Usage: _adapter_link_items <from_id> <to_id> <link_type>
-# Link types (matched ignoring case): Parent, Child, Related. Satisfies is
-# UNSUPPORTED: Azure DevOps has no such relation type (docs/board-port.md
-# § link_items).
+# Link types (matched ignoring case): Parent, Child, Related, Predecessor,
+# Successor. Satisfies is UNSUPPORTED: Azure DevOps has no such relation type
+# (docs/board-port.md § link_items). An order link (Predecessor, Successor) from
+# an item to itself is refused before any request; one that would close a circle
+# is left to Azure DevOps to refuse, and a refusal is reported as FAILED. That it
+# does refuse one over REST is not verified (docs/board-port.md § link_items).
 # Exit: 0 success, 1 skip (404), 2 error or UNSUPPORTED — the same code under
 # this adapter's registered legacy-exit2 deviation; only the "UNSUPPORTED:" line
 # on stderr tells them apart.
@@ -1026,9 +1032,11 @@ _adapter_link_items() {
     return 2
   fi
 
-  local from_id="$1"
-  local to_id="$2"
-  local link_type
+  # Without leading zeros, as unlink_items has them: "09" never ends a relation
+  # URL that the pre-read below looks for.
+  local from_id to_id link_type
+  from_id="$(_azdo_canon_id "$1")"
+  to_id="$(_azdo_canon_id "$2")"
   link_type="$(_azdo_link_type "$3")" || link_type=""
 
   # Map port link types to AzDO relation types. The relation is written on
@@ -1036,6 +1044,8 @@ _adapter_link_items() {
   # parent of to) is -Forward ("Child" in the AzDO UI) and Child is -Reverse
   # ("Parent" there). Azure DevOps keeps the other end itself, so Child(a,b) is
   # the same link as Parent(b,a), and the pre-read below finds it either way.
+  # Likewise Predecessor (from lands first) is Dependency-Forward ("Successor" in
+  # the AzDO UI: to is the successor) and Successor is Dependency-Reverse.
   local rel_type
   case "$link_type" in
     parent)
@@ -1047,6 +1057,12 @@ _adapter_link_items() {
     related)
       rel_type="System.LinkTypes.Related"
       ;;
+    predecessor)
+      rel_type="System.LinkTypes.Dependency-Forward"
+      ;;
+    successor)
+      rel_type="System.LinkTypes.Dependency-Reverse"
+      ;;
     satisfies)
       # Said, not substituted: writing a Related link here would report a
       # relationship the board does not hold.
@@ -1057,6 +1073,13 @@ _adapter_link_items() {
       echo "Error: Unsupported link type: $(_azdo_quoted "$(_azdo_shown "$3")")" >&2
       return 2
       ;;
+  esac
+  case "$link_type" in
+    predecessor|successor)
+      if [ "$from_id" = "$to_id" ]; then
+        echo "  ERROR: link_items $from_id -> $to_id ($link_type) — an item cannot be ordered before or after itself; refusing before any request" >&2
+        return 2
+      fi ;;
   esac
   _check_config || return 2
 
@@ -1094,11 +1117,18 @@ _adapter_link_items() {
     echo "  ERROR: link_items $from_id -> $to_id — could not read the existing relations (not a relation array); refusing to write" >&2
     return 2
   fi
-  if printf '%s' "$existing" | jq -e --arg rel "$rel_type" --arg id "$to_id" '
-      any(.[]?; .rel == $rel and ((.url // "") | ascii_downcase | endswith("/_apis/wit/workitems/" + $id)))' >/dev/null 2>&1; then
-    echo "  INFO: link $from_id -> $to_id ($link_type) already exists; nothing to write" >&2
-    return 0
-  fi
+  # jq -e exits 0 for true and 1 for false; anything else is a relation it could
+  # not search, which is not "no such link yet".
+  rel_rc=0
+  printf '%s' "$existing" | jq -e --arg rel "$rel_type" --arg id "$to_id" '
+      any(.[]; .rel == $rel and ((.url // "") | ascii_downcase | endswith("/_apis/wit/workitems/" + $id)))' >/dev/null 2>&1 || rel_rc=$?
+  case "$rel_rc" in
+    0) echo "  INFO: link $from_id -> $to_id ($link_type) already exists; nothing to write" >&2
+       return 0 ;;
+    1) ;;
+    *) echo "  ERROR: link_items $from_id -> $to_id — could not search the existing relations; refusing to write" >&2
+       return 2 ;;
+  esac
 
   # LIVE mode: add the link
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
@@ -1112,7 +1142,15 @@ _adapter_link_items() {
   }
 
   local update_url="${azdo_base_url}/wit/workitems/${from_id}?api-version=${AZDO_API_VERSION}"
-  http_patch "$update_url" "$link_patch" "link work items $from_id -> $to_id"
+  local rc=0
+  http_patch "$update_url" "$link_patch" "link work items $from_id -> $to_id" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    case "$link_type" in
+      predecessor|successor)
+        echo "  ERROR: link_items $from_id -> $to_id ($link_type) — the order was not reported as recorded (see the error above). If Azure DevOps refused it, the link may close a circle; after a transport or server error the outcome is unknown, so read the relations again before retrying." >&2 ;;
+    esac
+  fi
+  return "$rc"
 }
 
 # _adapter_query_ready — query for Stories ready to be claimed
@@ -1578,6 +1616,8 @@ _adapter_get_item() {
 # _adapter_get_relations — get relations for a work item (read-only)
 # Usage: _adapter_get_relations <id>
 # Returns: JSON array of relations on stdout
+#   as Azure DevOps answers them: rel says what the TARGET is to this item, so
+#   Dependency-Reverse points at an item that lands before this one
 # Exit: 0 success, 1 skip (404), 2 error
 _adapter_get_relations() {
   _require_numeric_id "${1-}" "get_relations" || return 2
@@ -1955,10 +1995,11 @@ _azdo_write_not_done() {
   echo "  ERROR: $1 — the write did not report success (see the error above). If it was refused because the item changed after it was read (rev $2), nothing was overwritten; after a transport or server error its outcome is unknown. Read the item again before retrying." >&2
 }
 
-# _adapter_unlink_items <from_id> <to_id> <Parent|Related> — remove the one
-# link that link_items <from_id> <to_id> <type> makes (AB#989): the relation on
-# from_id whose rel is that type and whose target is to_id. Azure DevOps keeps
-# the reverse end itself, so removing it here removes both ends. One PATCH,
+# _adapter_unlink_items <from_id> <to_id> <Parent|Related|Predecessor|Successor>
+# — remove the one link that link_items <from_id> <to_id> <type> makes (AB#989):
+# the relation on from_id whose rel is that type and whose target is to_id. Azure
+# DevOps keeps the reverse end itself, so removing it here removes both ends, and
+# Successor(b,a) finds a link made as Predecessor(a,b). One PATCH,
 # opening with `test /rev`, so a concurrent edit fails the write rather than
 # shift the relation index under it.
 # Exit: 0 removed, 1 skip (no such link, or from_id not found), 2 error
@@ -1980,8 +2021,10 @@ _adapter_unlink_items() (
   case "$link_type" in
     parent)  link_type=Parent;  rel_type="System.LinkTypes.Hierarchy-Forward" ;;
     related) link_type=Related; rel_type="System.LinkTypes.Related" ;;
+    predecessor) link_type=Predecessor; rel_type="System.LinkTypes.Dependency-Forward" ;;
+    successor)   link_type=Successor;   rel_type="System.LinkTypes.Dependency-Reverse" ;;
     *)
-      echo "  ERROR: unlink_items — unknown link type $(_azdo_quoted "$(_azdo_shown "$3")") (Parent|Related)" >&2
+      echo "  ERROR: unlink_items — unknown link type $(_azdo_quoted "$(_azdo_shown "$3")") (Parent|Related|Predecessor|Successor)" >&2
       return 2 ;;
   esac
   _check_config || return 2

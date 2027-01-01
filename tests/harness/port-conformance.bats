@@ -889,6 +889,129 @@ conformance_seed_tagged() {
   [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ] || { echo "a non-PERFORMED unlink_items changed the board"; return 1; }
 }
 
+# conformance_link <from> <to> <type> — link_items must report PERFORMED.
+conformance_link() {
+  port_run link_items "$1" "$2" "$3"
+  [ "$status" -eq 0 ] || { echo "link_items $1 $2 $3 exited $status: $output"; return 1; }
+}
+
+# conformance_leaves_board <exit> <op> [args...] — the port exits <exit> and the
+# board file is byte for byte what it was.
+conformance_leaves_board() {
+  local want="$1" before; shift
+  before="$(cat "$MOCK_BOARD_STATE")"
+  port_run "$@"
+  [ "$status" -eq "$want" ] || { echo "$* exited $status, not $want: $output"; return 1; }
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ] || { echo "$* changed the board: $(jq -c .relations "$MOCK_BOARD_STATE")"; return 1; }
+}
+
+# conformance_order_of <id> — get_relations' answer for <id>, order ignored.
+conformance_order_of() {
+  port_run get_relations "$1"
+  [ "$status" -eq 0 ] || { echo "get_relations $1 exited $status: $output"; return 1; }
+  jq -c 'map([.type, .id]) | sort' <<<"$output"
+}
+
+@test "REQ-509: an order link is read back with its direction from both ends, and its two spellings are one link (AB#1135)" {
+  conformance_requires_lane
+  conformance_requires_reference
+  local a b c
+  a="$(conformance_seed_story)"; b="$(conformance_seed_story)"; c="$(conformance_seed_story)"
+  conformance_link "$a" "$b" Predecessor
+  conformance_link "$c" "$b" sUcCeSsOr       # b before c, and the type in another case
+  [ "$(conformance_order_of "$a")" = "[[\"Predecessor\",$b]]" ]
+  [ "$(conformance_order_of "$b")" = "[[\"Predecessor\",$c],[\"Successor\",$a]]" ]
+  [ "$(conformance_order_of "$c")" = "[[\"Successor\",$b]]" ]
+
+  # A repeat, in either spelling and with a zero-padded id, writes nothing.
+  conformance_leaves_board 0 link_items "$a" "$b" Predecessor
+  conformance_leaves_board 0 link_items "$b" "$a" Successor
+  conformance_leaves_board 0 link_items "$b" "$c" predecessor
+  conformance_leaves_board 0 link_items "0$a" "00$b" PREDECESSOR
+}
+
+@test "REQ-509: unlink_items takes one order link from either end and leaves every other link (AB#1135)" {
+  conformance_requires_lane
+  conformance_requires_reference
+  local a b c
+  a="$(conformance_seed_story)"; b="$(conformance_seed_story)"; c="$(conformance_seed_story)"
+  conformance_link "$a" "$b" Predecessor
+  conformance_link "$a" "$b" Parent
+  conformance_link "$a" "$b" Related
+  conformance_link "$b" "$c" Predecessor
+
+  # Not there: the order the other way round, and a pair with no order.
+  conformance_leaves_board 1 unlink_items "$b" "$a" Predecessor
+  conformance_leaves_board 1 unlink_items "$a" "$b" Successor
+  conformance_leaves_board 1 unlink_items "$a" "$c" Predecessor
+  conformance_leaves_board 1 unlink_items "$a" 999999 Successor
+
+  # Recorded as Predecessor(a,b), removed as Successor(b,a); then b before c.
+  port_run unlink_items "$b" "$a" successor
+  [ "$status" -eq 0 ] || { echo "unlink_items exited $status: $output"; return 1; }
+  [ "$(jq -c '[.relations[] | [.from, .to, .type]] | sort' "$MOCK_BOARD_STATE")" = \
+    "$(jq -nc --argjson a "$a" --argjson b "$b" --argjson c "$c" '[[$a,$b,"Parent"],[$a,$b,"Related"],[$b,$c,"Predecessor"]] | sort')" ] \
+    || { echo "removed more or less than the named link: $(jq -c .relations "$MOCK_BOARD_STATE")"; return 1; }
+  conformance_leaves_board 1 unlink_items "$b" "$a" Successor
+  port_run unlink_items "$b" "$c" Predecessor
+  [ "$status" -eq 0 ] || { echo "unlink_items exited $status: $output"; return 1; }
+
+  # With a before b gone, b before a is no circle.
+  conformance_link "$b" "$a" Predecessor
+}
+
+@test "REQ-509: an order link to itself or one that closes a circle is FAILED and writes nothing, on a board that holds a circle too (AB#1135)" {
+  conformance_requires_lane
+  conformance_requires_reference
+  local a b c d e
+  a="$(conformance_seed_story)"; b="$(conformance_seed_story)"; c="$(conformance_seed_story)"
+  d="$(conformance_seed_story)"; e="$(conformance_seed_story)"
+  conformance_link "$a" "$b" Predecessor
+  conformance_leaves_board 3 link_items "$a" "$a" Predecessor
+  conformance_leaves_board 3 link_items "$a" "0$a" Successor
+  [[ "$output" == *"before or after itself"* ]] || { echo "$output"; return 1; }
+  conformance_leaves_board 3 link_items "$b" "$a" Predecessor
+  [[ "$output" == *"would close a circle"* ]] || { echo "$output"; return 1; }
+  # Four items long, with the links recorded in both spellings.
+  conformance_link "$c" "$b" Successor
+  conformance_link "$c" "$d" Predecessor
+  conformance_leaves_board 3 link_items "$d" "$a" Predecessor
+  conformance_leaves_board 3 link_items "$a" "$d" Successor
+
+  # A circle someone wrote into the board does not make the search run on: a
+  # link that joins it is judged, whichever way the answer goes.
+  jq --argjson a "$a" --argjson d "$d" '.relations += [{from: $d, to: $a, type: "Predecessor"}]' \
+    "$MOCK_BOARD_STATE" >"$MOCK_BOARD_STATE.new"
+  mv "$MOCK_BOARD_STATE.new" "$MOCK_BOARD_STATE"
+  local rc=0
+  conformance_with_timeout 30 env BOARD_PLATFORM=mock bash "$PORT" link_items "$a" "$e" Predecessor >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] || { echo "linking next to a circle exited $rc (137: it ran on)"; return 1; }
+  conformance_leaves_board 3 link_items "$e" "$c" Predecessor
+}
+
+@test "REQ-509: a malformed order link is FAILED, and no-write mode writes nothing and says so (AB#1135)" {
+  conformance_requires_lane
+  conformance_requires_reference
+  local a b op bad
+  a="$(conformance_seed_story)"; b="$(conformance_seed_story)"
+  conformance_link "$a" "$b" Related
+  for op in link_items unlink_items; do
+    # The whole value must name the type, and it is never printed raw.
+    for bad in $'Predecessor\xff\e[2J' $'Successor\n' ' Predecessor' Predecessors; do
+      conformance_leaves_board 3 "$op" "$a" "$b" "$bad"
+      [[ "$output" == *"unknown link type \""* ]] || { echo "$op: $output"; return 1; }
+      [ "$(LC_ALL=C tr -cd '\033\377' <<<"$output" | wc -c)" -eq 0 ] || { echo "$op printed raw bytes"; return 1; }
+    done
+    for bad in x "../$b" $'1\e[2J' ''; do
+      conformance_leaves_board 3 "$op" "$a" "$bad" Predecessor
+      [ "$(LC_ALL=C tr -cd '\033' <<<"$output" | wc -c)" -eq 0 ] || { echo "$op printed raw bytes"; return 1; }
+    done
+    BOARD_DRY_RUN=1 conformance_leaves_board 0 "$op" "$a" "$b" Predecessor
+    [[ "$output" == *"[DRY-RUN] Would "*"(Predecessor)"* ]] || { echo "$op: $output"; return 1; }
+  done
+  BOARD_DRY_RUN=1 conformance_leaves_board 3 link_items "$a" "$a" Successor
+}
+
 @test "REQ-509: get_comments reads back what add_comment wrote, and sanitizes untrusted text (AB#628)" {
   conformance_requires_lane
   conformance_requires_reference

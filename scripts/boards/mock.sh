@@ -2,7 +2,7 @@
 # mock.sh — reference board adapter. File-backed, offline, credential-free.
 #
 # @port-adapter: mock
-# @port-contract: 1.1.0
+# @port-contract: 1.2.0
 # @auth-capability: user-session
 # @auth-least-authority: write access to $MOCK_BOARD_STATE (default .claude/mock-board.json) and nothing else; makes no network call
 # @auth-fallback-var: none
@@ -867,8 +867,17 @@ _adapter_update_item() {
   _mock_write "$next"
 }
 
-# _adapter_link_items <from> <to> <Parent|Child|Related|Satisfies>
-# 0 PERFORMED · 1 DECLINED (either end missing) · 3 FAILED (unknown link type).
+# _MOCK_JQ_INVERSE — jq: the type a link has when it is named from its other
+# end; null for a type that has no such spelling (Satisfies). The one place that
+# says Child(b,a) is Parent(a,b) and Successor(b,a) is Predecessor(a,b).
+_MOCK_JQ_INVERSE='def inverse:
+    if . == "Parent" then "Child" elif . == "Child" then "Parent"
+    elif . == "Predecessor" then "Successor" elif . == "Successor" then "Predecessor"
+    elif . == "Related" then "Related" else null end;'
+
+# _adapter_link_items <from> <to> <Parent|Child|Related|Satisfies|Predecessor|Successor>
+# 0 PERFORMED · 1 DECLINED (either end missing) · 3 FAILED (unknown link type,
+# or an order link from an item to itself or one that would close a circle).
 _adapter_link_items() {
   local from="${1:-}" to="${2:-}" type="${3:-}"
   if [ -z "$from" ] || [ -z "$to" ] || [ -z "$type" ]; then
@@ -876,13 +885,27 @@ _adapter_link_items() {
     return 3
   fi
   # Matched ignoring case, as the live adapters and unlink_items match it, and
-  # stored under its canonical spelling (AB#989).
-  case "$(printf '%s' "$type" | tr '[:upper:]' '[:lower:]')" in
-    parent)    type=Parent ;;
-    child)     type=Child ;;
-    related)   type=Related ;;
-    satisfies) type=Satisfies ;;
-    *) echo "  ERROR: unknown link type $(_mock_quoted "$(_mock_shown "$type")") (Parent|Child|Related|Satisfies)" >&2; return 3 ;;
+  # stored under its canonical spelling (AB#989). The WHOLE value must name a
+  # type: LC_ALL=C because macOS tr stops at a malformed byte in a UTF-8 locale
+  # after printing what came before it, the '.' because $(...) drops a trailing
+  # newline (as _azdo_link_type in azuredevops.sh).
+  case "$(printf '%s.' "$type" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+    parent.)      type=Parent ;;
+    child.)       type=Child ;;
+    related.)     type=Related ;;
+    satisfies.)   type=Satisfies ;;
+    predecessor.) type=Predecessor ;;
+    successor.)   type=Successor ;;
+    *) echo "  ERROR: unknown link type $(_mock_quoted "$(_mock_shown "$type")") (Parent|Child|Related|Satisfies|Predecessor|Successor)" >&2; return 3 ;;
+  esac
+  case "$type" in
+    Predecessor|Successor)
+      from="$(_mock_check_id "link_items (from_id)" "$from")" || return 3
+      to="$(_mock_check_id "link_items (to_id)" "$to")" || return 3
+      if [ "$from" = "$to" ]; then
+        echo "  ERROR: link_items $from -> $to ($type) — an item cannot be ordered before or after itself; nothing written" >&2
+        return 3
+      fi ;;
   esac
 
   if _mock_is_dry_run; then
@@ -903,16 +926,39 @@ _adapter_link_items() {
 
   # Idempotent (AB#665): an identical relation already on the board is
   # PERFORMED with no write — "the relationship exists" already holds. Related
-  # is symmetric, and Parent(a,b) is the same link as Child(b,a).
-  if printf '%s' "$state" | jq -e --arg f "$from" --arg t "$to" --arg ty "$type" '
-      ($f|tonumber) as $a | ($t|tonumber) as $b
+  # is symmetric, and Parent(a,b) is the same link as Child(b,a), as
+  # Predecessor(a,b) is Successor(b,a).
+  if printf '%s' "$state" | jq -e --arg f "$from" --arg t "$to" --arg ty "$type" "$_MOCK_JQ_INVERSE"'
+      ($f|tonumber) as $a | ($t|tonumber) as $b | ($ty | inverse) as $inv
       | any(.relations[];
           (.from == $a and .to == $b and .type == $ty)
-          or ($ty == "Related" and .type == "Related" and .from == $b and .to == $a)
-          or ($ty == "Parent" and .type == "Child" and .from == $b and .to == $a)
-          or ($ty == "Child" and .type == "Parent" and .from == $b and .to == $a))' >/dev/null 2>&1; then
+          or ($inv != null and .type == $inv and .from == $b and .to == $a))' >/dev/null 2>&1; then
     echo "  INFO: link $from -> $to ($type) already exists; nothing to write" >&2
     return 0
+  fi
+
+  # An order link that would close a circle is refused: the item that would land
+  # first already comes, directly or through others, after the one that would
+  # land second. `after` grows a set of ids and stops when it stops growing, so
+  # a board that already holds a circle cannot make it run on.
+  if [ "$type" = Predecessor ] || [ "$type" = Successor ]; then
+    local rc=0 first="$from" second="$to"
+    [ "$type" = Predecessor ] || { first="$to"; second="$from"; }
+    # shellcheck disable=SC2016  # a jq program: $x/$y/$edges are jq variables
+    _mock_jq_test --arg f "$first" --arg s "$second" '
+        ($f|tonumber) as $x | ($s|tonumber) as $y
+        | [ (.relations // [])[] | if .type == "Predecessor" then [.from, .to]
+                                   elif .type == "Successor" then [.to, .from] else empty end ] as $edges
+        | def after: . as $set
+            | ($set + [ $edges[] | select(.[0] as $e | any($set[]; . == $e)) | .[1] ] | unique) as $more
+            | if ($more | length) == ($set | length) then $set else ($more | after) end;
+          any([$y] | after | .[]; . == $x)' || rc=$?
+    case "$rc" in
+      0) echo "  ERROR: link_items $from -> $to ($type) — $first already comes after $second, so this would close a circle; nothing written" >&2
+         return 3 ;;
+      1) ;;
+      *) return 3 ;;
+    esac
   fi
 
   local next
@@ -1053,7 +1099,9 @@ _adapter_get_item() {
   printf '%s' "$state" | jq -c --arg id "$id" '.items[$id]'
 }
 
-# _adapter_get_relations <id> — every relation with this item at either end.
+# _adapter_get_relations <id> — every relation with this item at either end, as
+# {type, id}: type is what THIS item is to item <id> ("Predecessor": this item
+# lands first).
 # 0 PERFORMED · 1 DECLINED (not found) · 3 FAILED.
 _adapter_get_relations() {
   local id="${1:-}"
@@ -1063,12 +1111,12 @@ _adapter_get_relations() {
     echo "  WARN: get_relations $id — not found, skipping" >&2
     return 1
   fi
-  printf '%s' "$state" | jq -c --arg id "$id" '
+  printf '%s' "$state" | jq -c --arg id "$id" "$_MOCK_JQ_INVERSE"'
     [ .relations[]
       | select((.from | tostring) == $id or (.to | tostring) == $id)
       | if (.from | tostring) == $id
         then {type: .type, id: .to}
-        else {type: (if .type == "Parent" then "Child" elif .type == "Child" then "Parent" else .type end), id: .from}
+        else {type: ((.type | inverse) // .type), id: .from}
         end ]'
 }
 
@@ -1319,11 +1367,11 @@ _adapter_remove_tag() {
   _mock_write "$next"
 }
 
-# _adapter_unlink_items <from> <to> <Parent|Related> — remove the one link that
-# link_items <from> <to> <type> would have made, and nothing else. Related is
-# symmetric, and Parent(a,b) is the same link as Child(b,a), exactly as
-# link_items treats them. The type is matched ignoring case, as link_items
-# matches it.
+# _adapter_unlink_items <from> <to> <Parent|Related|Predecessor|Successor> —
+# remove the one link that link_items <from> <to> <type> would have made, and
+# nothing else. Related is symmetric, Parent(a,b) is the same link as
+# Child(b,a), and Predecessor(a,b) as Successor(b,a), exactly as link_items
+# treats them. The type is matched ignoring case, as link_items matches it.
 # 0 PERFORMED · 1 DECLINED (no such link, or either end missing) · 3 FAILED.
 _adapter_unlink_items() {
   if [ $# -lt 3 ] || [ -z "${3:-}" ]; then
@@ -1333,10 +1381,12 @@ _adapter_unlink_items() {
   local from to kind rc
   from="$(_mock_check_id "unlink_items (from_id)" "$1")" || return 3
   to="$(_mock_check_id "unlink_items (to_id)" "$2")" || return 3
-  case "$(printf '%s' "$3" | tr '[:upper:]' '[:lower:]')" in
-    parent)  kind=Parent ;;
-    related) kind=Related ;;
-    *) echo "  ERROR: unlink_items — unknown link type $(_mock_quoted "$(_mock_shown "$3")") (Parent|Related)" >&2; return 3 ;;
+  case "$(printf '%s.' "$3" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+    parent.)      kind=Parent ;;
+    related.)     kind=Related ;;
+    predecessor.) kind=Predecessor ;;
+    successor.)   kind=Successor ;;
+    *) echo "  ERROR: unlink_items — unknown link type $(_mock_quoted "$(_mock_shown "$3")") (Parent|Related|Predecessor|Successor)" >&2; return 3 ;;
   esac
 
   if _mock_is_dry_run; then
@@ -1366,10 +1416,9 @@ _adapter_unlink_items() {
   # The one rule for "this relation is the named link", shared by the test and
   # the removal so they cannot disagree.
   # shellcheck disable=SC2016  # a jq program: $a/$b/$k are jq bindings
-  local def_link='def is_link($a; $b; $k):
+  local def_link="$_MOCK_JQ_INVERSE"'def is_link($a; $b; $k):
       (.from == $a and .to == $b and .type == $k)
-      or ($k == "Related" and .type == "Related" and .from == $b and .to == $a)
-      or ($k == "Parent" and .type == "Child" and .from == $b and .to == $a);'
+      or (.type == ($k | inverse) and .from == $b and .to == $a);'
   rc=0
   # shellcheck disable=SC2016
   _mock_jq_test --arg f "$from" --arg t "$to" --arg k "$kind" "$def_link"'

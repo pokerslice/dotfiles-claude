@@ -16,7 +16,7 @@ adapter clauses of REQ-524 (authority resolved at runtime from ambient identity)
 
 ## Contract version
 
-Contract version: 1.1.0
+Contract version: 1.2.0
 
 The version is a property of *this document*: the operation set, the argument
 shapes, the outcome vocabulary and the configuration contract below. A change to
@@ -452,6 +452,8 @@ request-recording stubs there, never a real board.
 | `Child` | from is a child of to: the same link as `Parent` with the ends swapped | *(none)* |
 | `Related` | bidirectional | *(none)* |
 | `Satisfies` | from (a Story) satisfies to (a Requirement) | `azuredevops` |
+| `Predecessor` | from must land before to | *(none)* |
+| `Successor` | from must land after to: the same link as `Predecessor` with the ends swapped | *(none)* |
 
 <!-- contract:link-types:end -->
 
@@ -470,8 +472,64 @@ relation types API of this project's organisation, read 2026-12-28, lists none).
   exit `2` there, and only stderr tells them apart: an `UNSUPPORTED:` line for
   the first, an `Error:` or `ERROR:` line for the second.
 - **`github`** appends the reference to the Story's `Satisfies` Project field,
-  so `GH_FIELD_SATISFIES_ID` must be configured there.
+  so `GH_FIELD_SATISFIES_ID` must be configured there. When it cannot read what
+  the field holds, the call is FAILED and the field is not written. It is read by
+  its name, so the same goes when the field with that id is not a text field
+  named `Satisfies`. `get_relations` has only the name to go by and does not
+  notice a rename: it then answers without the `Satisfies` relations (from
+  GitHub's schema, not verified on a live Project). Best-effort: when two runners
+  add a reference to one Story at the same time, one of the two can be lost.
 - **`mock`** stores the relation under its own name.
+
+**`Predecessor` and `Successor` (AB#1135, contract 1.2.0)** record the order in
+which two items must land. As with `Parent`, the type says what `from_id` is to
+`to_id`: `link_items 4 5 Predecessor` means that 4 lands first, and it is the
+link that `link_items 5 4 Successor` names.
+
+**Nothing acts on these links yet.** Until AB#1137 lands, the **Dependencies**
+section of a Story stays the only thing the drain reads, and `/refine` does not
+write these links. <!-- DEFERRED: AB#1137 -->
+
+A link from an item to itself, or one that would close a circle directly or
+through other items, is FAILED and nothing is written. A self-link is refused
+before any request, in no-write mode too. An id that is not a plain integer is
+FAILED the same way. No-write mode does not look for a circle. On `azuredevops`
+the refusal of a circle is the platform's, see below.
+
+When the write itself fails, by a timeout or a server error for example, the call
+is FAILED too, but on `azuredevops` and `github` the link may be there all the
+same: read the relations again before retrying. `github` treats an answer that
+does not name the changed issue as such a failure.
+
+- **`azuredevops`** writes `System.LinkTypes.Dependency-Forward` on `from_id`
+  for `Predecessor` and `System.LinkTypes.Dependency-Reverse` for `Successor`
+  (names and direction from the relation types API of this project's
+  organisation, read 2026-12-28). The adapter does not look for a circle: it
+  relies on Azure DevOps to refuse one, and reports a refusal as FAILED.
+  Microsoft documents for this link type that "an error appears when you attempt
+  to create circular relationships"
+  ([link type reference](https://learn.microsoft.com/en-us/azure/devops/boards/queries/link-type-reference?view=azure-devops)).
+  Not verified on a live board: that the REST API gives that error too, with
+  which status, and for a circle through how many items.
+- **`github`** uses issue dependencies: the issue that lands later is "blocked
+  by" the earlier one (GraphQL `addBlockedBy`, `removeBlockedBy`, `blockedBy`
+  and `blocking`, as in
+  [GitHub's public schema](https://docs.github.com/public/fpt/schema.docs.graphql)).
+  GitHub's documentation does not say whether it refuses a circle, so before it
+  writes, the adapter follows the order back from the earlier issue, through what
+  each issue is blocked by, one read per issue. The call is FAILED and nothing is
+  written when more than 200 issues come before it, or when one of those lists,
+  or that of the later issue, is not whole: malformed, shorter than its
+  `totalCount`, or with a `null` for an issue. So an issue with a hidden blocker
+  cannot be given another one through this adapter, and neither it nor an issue
+  that comes after it can be made to come before another one. For a link that is
+  already there nothing is followed: the call is PERFORMED when the lists of both
+  ends are whole, and FAILED when either is not. Best-effort: a link that another
+  runner adds between the reads and the write is not seen. Checked against stubs,
+  never on a live repository. Not verified: how GitHub answers a blocker that the
+  token may not see. One that it left out of the list and of the count would go
+  unnoticed.
+- **`mock`** looks for a circle in the stored relations, under the board lock.
 
 **Idempotent on `azuredevops` and `mock` (AB#665).** If the identical relation
 is already on the board, `link_items` writes nothing, prints a note on stderr,
@@ -495,17 +553,28 @@ would otherwise reject the duplicate relation.
     whitespace-only body, non-JSON, several JSON documents, a top-level
     `null`, array or string, and a string-typed `relations`. `get_relations`
     applies the same rule and reports FAILED rather than a relation set.
+    `link_items` also refuses relations it cannot search, one that is not an
+    object for example.
   - **Read as "no relations" (`[]`), so the link IS written:** a work-item object
     with no `relations` key (`{}`) or with `"relations": null`. This is the safe
     direction: at worst it writes a link that already exists, and AzDO's own
     duplicate rejection then makes the call FAILED. It never wrongly reports
     PERFORMED.
+
+  `Predecessor` and `Successor` are read and matched the same way, through their
+  own two relation types.
 - **`mock`** treats Related as symmetric, and treats `Parent(a,b)` and
-  `Child(b,a)` as the same link. It matches `link_type` ignoring case, as the
+  `Child(b,a)` as the same link, and `Predecessor(a,b)` and `Successor(b,a)`.
+  It matches `link_type` ignoring case, as the
   live adapters do and as `unlink_items` does, and stores the canonical
   spelling.
 - **`github`** is not idempotent: a repeated Related adds another cross-reference
-  comment. A repeated Satisfies, though, is already deduplicated.
+  comment. A repeated Satisfies, though, is already deduplicated, and a repeated
+  Predecessor or Successor writes nothing (it can be FAILED, see above).
+  Both ids must be plain integers for every link type; anything else is FAILED
+  before any request. A `to_id` that does not exist is not noticed for `Satisfies`
+  and `Related`, and a `Related` from an issue that does not exist is FAILED, not
+  DECLINED.
 
 ### query_ready
 
@@ -658,6 +727,28 @@ get_relations <id>
 # 0 PERFORMED · 1 DECLINED (not found) · 2 UNSUPPORTED · 3 FAILED
 ```
 
+**The shape differs per platform**, and so does what a type describes: the item
+asked about, or the other one. AB#804 records that for `Parent`. For an order
+link, after `link_items 4 5 Predecessor` (4 lands first):
+
+| Platform | `get_relations 4` | `get_relations 5` | The type or `rel` says |
+|---|---|---|---|
+| `azuredevops` | `{"rel":"System.LinkTypes.Dependency-Forward","url":"…/5"}` | `{"rel":"System.LinkTypes.Dependency-Reverse","url":"…/4"}` | what the **other** item is: `-Reverse` points at an item that lands first |
+| `github` | `{"type":"Successor","number":5}` | `{"type":"Predecessor","number":4}` | what the **other** issue is: `Predecessor` names an issue that lands first |
+| `mock` | `{"type":"Predecessor","id":5}` | `{"type":"Successor","id":4}` | what the item **asked about** is: `Successor` names an item that lands first |
+
+On `github` the parent, the sub-issues and the order links are the issue's own;
+only `Satisfies` needs the issue to be in the configured Project. A parent or
+sub-issue in another repository is left out, only the first 50 sub-issues are
+read, and a `Related` cross-reference, being a comment, is not answered. An order
+link to an issue in another repository, or one that GitHub answers as `null`, has
+`"number": null`, and so has one extra entry when a list holds fewer issues than
+its `totalCount`. Such an entry means "there is an order link here that cannot be
+resolved", never "none". An answer without the issue or without its order lists
+is FAILED, and so is one that holds the issue but comes with an error. That
+GitHub answers `null` for an issue the token may not see is not verified on a
+live repository.
+
 ### list_items
 
 Enumerate existing items of a type, optionally filtered by state. Read-only.
@@ -792,8 +883,10 @@ other link between the two items is touched.
 
 ```sh
 unlink_items <from_id> <to_id> <link_type>
-# link_type — Parent  (from is parent of to)
-#             Related (bidirectional)
+# link_type — Parent      (from is parent of to)
+#             Related     (bidirectional)
+#             Predecessor (from lands before to)
+#             Successor   (from lands after to)
 #             matched ignoring case
 #
 # 0 PERFORMED (removed) · 1 DECLINED (no such link, or an end not found)
@@ -802,14 +895,15 @@ unlink_items <from_id> <to_id> <link_type>
 
 Any other `link_type` (`Child`, `Satisfies`, …) is FAILED: unlinking it is not
 part of the contract. A link made as `Child(a,b)` is the link `Parent(b,a)`, so
-remove it as `unlink_items <b> <a> Parent`. A link that does not exist is
-DECLINED, and nothing is written.
+remove it as `unlink_items <b> <a> Parent`. An order link can be named from
+either end: `Predecessor(a,b)` and `Successor(b,a)` remove the same link. A link
+that does not exist is DECLINED, and nothing is written.
 
-| Platform | `Parent` | `Related` |
-|---|---|---|
-| `azuredevops` | supported | supported |
-| `github` | supported (sub-issue removal) | **UNSUPPORTED** (exit `2`) |
-| `mock` | supported | supported |
+| Platform | `Parent` | `Related` | `Predecessor`, `Successor` |
+|---|---|---|---|
+| `azuredevops` | supported | supported | supported |
+| `github` | supported (sub-issue removal) | **UNSUPPORTED** (exit `2`) | supported (issue dependency removal) |
+| `mock` | supported | supported | supported |
 
 GitHub's `Related` UNSUPPORTED falls under the registered `legacy-exit2`
 deviation (see *Known deviations*): on that adapter FAILED is exit `2`
@@ -819,9 +913,10 @@ the second. A caller that cannot read stderr treats every non-zero exit as
 "not removed".
 
 - **Azure DevOps** — reads `from_id`'s relations with its revision, finds the
-  relation whose `rel` is the type (`System.LinkTypes.Hierarchy-Forward` or
-  `System.LinkTypes.Related`) and whose target is `to_id` (matched as
-  `link_items` matches it), and removes it in one PATCH: `test /rev`,
+  relation whose `rel` is the type (`System.LinkTypes.Hierarchy-Forward`,
+  `System.LinkTypes.Related`, or for `Predecessor` and `Successor`
+  `System.LinkTypes.Dependency-Forward` and `-Reverse`) and whose target is
+  `to_id` (matched as `link_items` matches it), and removes it in one PATCH: `test /rev`,
   `remove /relations/<index>`, and a `System.History` entry. Azure DevOps keeps
   the reverse end itself, so both ends go. A stale revision is FAILED (exit `2`)
   and nothing is overwritten. A read that is not one work item with an integer
@@ -831,13 +926,21 @@ the second. A caller that cannot read stderr treats every non-zero exit as
   canonical type name and the runner. With no credential it announces a
   `DRY-RUN`.
 - **GitHub** — `Parent` removes the native sub-issue relation (`removeSubIssue`)
-  when `to_id`'s parent is `from_id` in the configured repository. `Related`
+  when `from_id` is the parent of `to_id`. `Predecessor` and `Successor` remove
+  the issue dependency (`removeBlockedBy`) when the later issue is blocked by the
+  earlier one. The parent, or the earlier issue, is looked for in the repository
+  that GitHub says the other issue is in, so a rename does not hide a link.
+  `Related`
   is UNSUPPORTED: `link_items` records it as a cross-reference comment, and a
   comment is not a link that can be removed. The caller decides whether to
   proceed without it. An answer that succeeds but carries no issue object is
-  FAILED, never "no link".
+  FAILED, never "no link". When the later issue's list is not whole (what that
+  means is under `link_items`), an order link that is not in it is FAILED too,
+  and one that is in it is removed. After a failed write, or one that GitHub's
+  answer does not confirm, read the relations again: its outcome is unknown.
 - **mock** — removes the relation under the board lock. Related is symmetric,
-  and `Parent(a,b)` is the same link as `Child(b,a)`, as in `link_items`.
+  `Parent(a,b)` is the same link as `Child(b,a)`, and `Predecessor(a,b)` as
+  `Successor(b,a)`, as in `link_items`.
 
 ---
 
@@ -1092,4 +1195,4 @@ guard.
 
 `record_verification` (used by `scripts/record-verification.sh`) is a
 specialized update operation. It remains in the Azure DevOps adapter and is not
-part of the port's operation set at contract 1.1.0.
+part of the port's operation set at contract 1.2.0.

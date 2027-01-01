@@ -1293,11 +1293,12 @@ case "$query" in
           content: ({number: .n, title: .v.title, issueType: {name: .v.type}, labels: {nodes: []}}
                     + if $rs then {repository: {nameWithOwner: .repo}} else {} end)}))}}}}' "$B" ;;
   *subIssues*)
-    jq --arg n "$n" --argjson rs "$repo_sel" '(.repo // "acme/widget") as $r
-      | {data: {repository: {issue: {parent: null,
+    jq --arg n "$n" --argjson rs "$repo_sel" '(.repo // "acme/widget") as $r | {totalCount: 0, nodes: []} as $none
+      | {data: {repository: {issue: ((if $rs then {repository: {nameWithOwner: ($r | ascii_downcase)}} else {} end)
+      + {blockedBy: $none, blocking: $none, parent: null,
       subIssues: {nodes: [.items[$n].children[]? | (if type == "object" then . else {repo: $r, number: .} end)
         | {number} + if $rs then {repository: {nameWithOwner: .repo}} else {} end]},
-      projectItems: {nodes: [{project: {id: "PVT_x"}, sa: null}]}}}}}' "$B" ;;
+      projectItems: {nodes: [{project: {id: "PVT_x"}, sa: null}]}})}}}' "$B" ;;
   *issueType*)
     jq --arg n "$n" --argjson sel "$sel" '.items[$n] as $x
       | {data: {repository: {issue: {number: ($n | tonumber), title: $x.title, body: "", state: "OPEN",

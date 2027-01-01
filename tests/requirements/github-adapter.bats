@@ -204,7 +204,7 @@ fi
 if [ "\$1 \$2" = "api graphql" ]; then
   case "\$*" in
     *subIssues*)
-      echo '{"data":{"repository":{"issue":{"parent":{"number":7,"repository":{"nameWithOwner":"o/r"}},"subIssues":{"nodes":[{"number":11,"repository":{"nameWithOwner":"o/r"}}]},"projectItems":{"nodes":[{"project":{"id":"PVT_x"},"sa":{"text":"#42"}}]}}}}}' ;;
+      echo '{"data":{"repository":{"issue":{"repository":{"nameWithOwner":"o/r"},"blockedBy":{"totalCount":0,"nodes":[]},"blocking":{"totalCount":0,"nodes":[]},"parent":{"number":7,"repository":{"nameWithOwner":"o/r"}},"subIssues":{"nodes":[{"number":11,"repository":{"nameWithOwner":"o/r"}}]},"projectItems":{"nodes":[{"project":{"id":"PVT_x"},"sa":{"text":"#42"}}]}}}}}' ;;
     *)
       echo '{"data":{"repository":{"issue":{"number":123,"title":"real title","body":"b","state":"OPEN","issueType":{"name":"Story"},"labels":{"nodes":[]},"assignees":{"nodes":[]},"projectItems":{"nodes":[{"project":{"id":"PVT_x"},"st":{"name":"New"},"pr":{"number":3},"sa":{"text":null}}]}}}}}' ;;
   esac
@@ -428,9 +428,10 @@ case "$q" in
   *subIssues*)
     jq -cn --argjson sel "$sel" '
       def r($repo): if $sel then {repository: {nameWithOwner: $repo}} else {} end;
-      {data: {repository: {issue: {parent: ({number: 7} + r("o/other")),
+      {totalCount: 0, nodes: []} as $none
+      | {data: {repository: {issue: (r("o/r") + {blockedBy: $none, blocking: $none, parent: ({number: 7} + r("o/other")),
         subIssues: {nodes: [({number: 11} + r("O/r")), ({number: 12} + r("o/other")), {number: 13}]},
-        projectItems: {nodes: [{project: {id: "PVT_x"}, sa: {text: "#42 o/other#43 O/R#44 oo/r#45"}}]}}}}}' ;;
+        projectItems: {nodes: [{project: {id: "PVT_x"}, sa: {text: "#42 o/other#43 O/R#44 oo/r#45"}}]}})}}}' ;;
 esac
 exit 0
 STUB

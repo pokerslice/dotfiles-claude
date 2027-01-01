@@ -80,7 +80,7 @@ printf '200'
 SH
   cat >"$STUBDIR/gh" <<'SH'
 #!/bin/bash
-argv="$*" o="" r="" n="" queries=0
+argv="$*" o="" r="" n="" i="" p="" f="" queries=0
 unknown() { printf 'gh unknown %s\n' "${1//$'\n'/ }" >>"$STUB_LOG"; exit 1; }
 [ -z "${GH_HOST-}${GH_REPO-}" ] || unknown "GH_HOST or GH_REPO"
 if [ "$1 $2" = "api graphql" ]; then
@@ -89,7 +89,7 @@ if [ "$1 $2" = "api graphql" ]; then
     case "$1" in -f|-F) ;; *) unknown "api graphql option ${1%%=*}" ;; esac
     # gh reads the value of -F from a file when it starts with '@'.
     case "$1 ${2-}" in "-F "*=@*) unknown "api graphql -F from a file" ;; *=*) ;; *) unknown "api graphql $1 without key=value" ;; esac
-    case "$2" in query=*) queries=$((queries + 1)) ;; o=*) o="${2#o=}" ;; r=*) r="${2#r=}" ;; n=*) n="${2#n=}" ;; esac
+    case "$2" in query=*) queries=$((queries + 1)) ;; o=*) o="${2#o=}" ;; r=*) r="${2#r=}" ;; n=*) n="${2#n=}" ;; i=*) i="${2#i=}" ;; p=*) p="${2#p=}" ;; f=*) f="${2#f=}" ;; esac
     shift 2
   done
   [ "$queries" -eq 1 ] || unknown "api graphql with $queries queries"
@@ -97,8 +97,29 @@ fi
 printf 'gh %s\n' "${argv//$'\n'/ }" >>"$STUB_LOG"
 case "$argv" in
   "auth status"|"issue comment "*) exit 0 ;;
-  "api graphql "*mutation*) echo '{"data":{}}' ;;
-  "api graphql "*) printf '{"data":{"repository":{"issue":{"id":"I_%s","projectItems":{"nodes":[{"id":"PVTI_%s","project":{"id":"PVT_links"},"fieldValueByName":null}]}}}}}\n' "$o/$r#$n" "$o/$r#$n" ;;
+  "api graphql "*mutation*) [ -z "${STUB_WRITE_FAIL-}" ] || { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
+    # The answer names what was changed; STUB_WRITE_ANSWER is another whole answer.
+    [ -z "${STUB_WRITE_ANSWER+x}" ] || { printf '%s' "$STUB_WRITE_ANSWER"; exit 0; }
+    case "$argv" in
+      *"{addBlockedBy("*) printf '{"data":{"addBlockedBy":{"issue":{"number":%s}}}}\n' "${i##*#}" ;;
+      *"{addSubIssue("*) printf '{"data":{"addSubIssue":{"issue":{"number":%s}}}}\n' "${p##*#}" ;;
+      *) printf '{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"%s"}}}}\n' "$i" ;;
+    esac ;;
+  # A Project item by its node id, no Satisfies text yet, and the name of the
+  # field asked about; or STUB_ITEM_TEXT, the whole answer (DOWN: a 502).
+  "api graphql "*"node(id:"*)
+    case "${STUB_ITEM_TEXT-}" in
+      DOWN) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
+      "") case "$argv" in *'field:node(id:$f){... on ProjectV2Field{name}}'*" f=PVTF_satisfies"*) f=Satisfies ;; esac
+          printf '{"data":{"node":{"id":"%s","fieldValueByName":null},"field":{"name":"%s"}}}\n' "$i" "$f" ;;
+      EMPTY) ;;
+      *) printf '%s\n' "$STUB_ITEM_TEXT" ;;
+    esac ;;
+  # An issue with no links yet, in the one Project.
+  "api graphql "*) jq -cn --arg i "$o/$r#$n" --arg r "$o/$r" '{totalCount: 0, nodes: []} as $none
+    | {data: {repository: {issue: {id: "I_\($i)", repository: {nameWithOwner: $r}, parent: null, subIssues: $none,
+        blockedBy: $none, blocking: $none,
+        projectItems: {totalCount: 1, nodes: [{id: "PVTI_\($i)", project: {id: "PVT_links"}, fieldValueByName: null}]}}}}}' ;;
   *) echo "unexpected gh call: $argv" >&2; exit 1 ;;
 esac
 SH
@@ -171,6 +192,7 @@ links_port() {
 links_canonical() {
   case "$1" in
     Child) echo "Parent $3 $2" ;;
+    Successor) echo "Predecessor $3 $2" ;;
     *) echo "$1 $2 $3" ;;
   esac
 }
@@ -213,6 +235,8 @@ links_observe_azuredevops() {
       System.LinkTypes.Hierarchy-Forward) links_canonical Parent "$from" "$to" ;;
       System.LinkTypes.Hierarchy-Reverse) links_canonical Child "$from" "$to" ;;
       System.LinkTypes.Related)           links_canonical Related "$from" "$to" ;;
+      System.LinkTypes.Dependency-Forward) links_canonical Predecessor "$from" "$to" ;;
+      System.LinkTypes.Dependency-Reverse) links_canonical Successor "$from" "$to" ;;
       *) echo "other: relation $rel $from $to" ;;
     esac
   done <"$CASE_DIR/log"
@@ -226,8 +250,12 @@ links_observe_github() {
   repo="$(links_config GITHUB_OWNER)/$(links_config GITHUB_REPO)" project="$(links_config GITHUB_PROJECT_ID)"
   local sub='gh api graphql -f query=mutation($p:ID!,$c:ID!){addSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}'
   local sat='gh api graphql -f query=mutation($p:ID!,$i:ID!,$f:ID!,$v:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{text:$v}}){projectV2Item{id}}}'
+  # The issue that lands later (i) is blocked by the one that lands first (b).
+  local dep='gh api graphql -f query=mutation($i:ID!,$b:ID!){addBlockedBy(input:{issueId:$i,blockingIssueId:$b}){issue{number}}}'
   while IFS= read -r line; do
-    if [[ "$line" =~ ^"$sub"\ -f\ p=I_"$repo"#([0-9]+)\ -f\ c=I_"$repo"#([0-9]+)$ ]]; then
+    if [[ "$line" =~ ^"$dep"\ -f\ i=I_"$repo"#([0-9]+)\ -f\ b=I_"$repo"#([0-9]+)$ ]]; then
+      links_canonical Predecessor "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^"$sub"\ -f\ p=I_"$repo"#([0-9]+)\ -f\ c=I_"$repo"#([0-9]+)$ ]]; then
       links_canonical Parent "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
     elif [[ "$line" =~ ^"$sat"\ -f\ p="$project"\ -f\ i=PVTI_"$repo"#([0-9]+)\ -f\ f=PVTF_satisfies\ -f\ v=#([0-9]+)$ ]]; then
       links_canonical Satisfies "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
@@ -396,6 +424,10 @@ links_rejects() {
   # The right type with the ends the wrong way round.
   dst="$(links_fixture_boards azuredevops <<<'_adapter_link_items() { honest_link_items "$1" "$2" "${3/Child/Parent}"; }')"
   links_rejects "$dst" azuredevops Child "the board got 'Parent 7 9'"
+  dst="$(links_fixture_boards azuredevops <<<'_adapter_link_items() { honest_link_items "$1" "$2" "${3/Successor/Predecessor}"; }')"
+  links_rejects "$dst" azuredevops Successor "the board got 'Predecessor 7 9'"
+  dst="$(links_fixture_boards github <<<'_adapter_link_items() { honest_link_items "$2" "$1" "$3"; }')"
+  links_rejects "$dst" github Predecessor "the board got 'Predecessor 9 7'"
 
   # UNSUPPORTED said while a link is written.
   dst="$(links_fixture_boards azuredevops <<'SH'
@@ -589,6 +621,108 @@ ROWS
   done
 }
 
+@test "AB#1135: github refuses an id that is no plain number for every link type, before any request and in DRY-RUN" {
+  local types; types="$(links_types)"
+  links_case "$BOARDS" github
+  # One shell for all calls, each in a subshell.
+  # shellcheck disable=SC2016  # expanded by the inner shell
+  links_env TYPES="$types" bash -c '
+    source "$0/port.sh"; set +e; n=0
+    check() {
+      n=$((n + 1))
+      out="$(set -e; link_items "$2" "$3" "$4" 2>"$HOME/err")"; rc=$?
+      [ "$rc" -eq 2 ] && [ -z "$out" ] && grep -qF "ERROR: link_items ($1)" "$HOME/err" && grep -qF "must be a plain integer" "$HOME/err" \
+        || echo "link_items $2 $3 $4 (BOARD_DRY_RUN: $BOARD_DRY_RUN) exited $rc: $out $(cat "$HOME/err")"
+    }
+    for BOARD_DRY_RUN in "" 1; do
+      for type in $TYPES; do
+        for id in "$@"; do check from_id "$id" 9 "$type"; check to_id 7 "$id" "$type"; done
+      done
+    done
+    echo "checked $n"' "$BOARDS" @/etc/hosts -1 '' '9 8' $'9\n8' 9x >"$CASE_DIR/out"
+  [ "$(cat "$CASE_DIR/out")" = "checked $(($(wc -l <<<"$types") * 24))" ] || { cat "$CASE_DIR/out"; return 1; }
+  [ ! -s "$CASE_DIR/log" ] || { cat "$CASE_DIR/log"; return 1; }
+}
+
+# links_satisfies_text — the text the current case wrote to the Satisfies field.
+links_satisfies_text() { sed -n 's/^gh api graphql .*updateProjectV2ItemFieldValue.* -f v=//p' "$CASE_DIR/log"; }
+
+@test "AB#1135: github Satisfies adds to what the field holds, and writes nothing when it cannot read it" {
+  local item text want left named='"field":{"name":"Satisfies"}'
+  links_case "$BOARDS" github
+  item="PVTI_$(links_config GITHUB_OWNER)/$(links_config GITHUB_REPO)#7"
+  while IFS='|' read -r text want; do
+    : >"$CASE_DIR/log"
+    links_port STUB_ITEM_TEXT="{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":$text},$named}}" link_items 07 09 Satisfies
+    [ "$rc" -eq 0 ] && [ "$(links_satisfies_text)" = "$want" ] || { echo "$text: exited $rc, wrote '$(links_satisfies_text)': $(cat "$CASE_DIR/err")"; return 1; }
+  done <<'ROWS'
+null|#9
+{"text":null}|#9
+{"text":""}|#9
+{"text":"#11 #12"}|#11 #12 #9
+{"text":"#11 #9"}|#11 #9
+{"text":"#99"}|#99 #9
+ROWS
+
+  # The last four: the field that is written has another name, or no text field has its id.
+  for text in DOWN EMPTY 'not json' '{}' "{\"data\":{\"node\":null,$named}}" "{\"data\":{\"node\":{\"id\":\"$item\"},$named}}" \
+      "{\"data\":{\"node\":{\"id\":\"PVTI_other\",\"fieldValueByName\":null},$named}}" "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":{}},$named}}" \
+      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":{\"text\":7}},$named}}" \
+      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":null},\"field\":{\"name\":\"Covers\"}}}" \
+      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":{\"text\":\"#11\"}},\"field\":{\"name\":\"Covers\"}}}" \
+      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":null},\"field\":{}}}" \
+      "{\"data\":{\"node\":{\"id\":\"$item\",\"fieldValueByName\":null},\"field\":null}}"; do
+    : >"$CASE_DIR/log"
+    links_port STUB_ITEM_TEXT="$text" link_items 7 9 Satisfies
+    [ "$rc" -eq 2 ] && [ -z "$(links_observe_github)" ] || { echo "$text: exited $rc, wrote '$(links_observe_github)'"; return 1; }
+    grep -q 'could not read .*Satisfies.*nothing written' "$CASE_DIR/err" || { cat "$CASE_DIR/err"; return 1; }
+    # The case's directory is TMPDIR too.
+    left="$(find "$CASE_DIR" -name 'board-github*')"
+    [ -z "$left" ] || { echo "$text: left $left"; return 1; }
+  done
+  links_port STUB_WRITE_FAIL=1 link_items 7 9 Satisfies
+  left="$(find "$CASE_DIR" -name 'board-github*')"
+  [ "$rc" -eq 2 ] && [ -z "$left" ] || { echo "a failed write exited $rc, left '$left'"; return 1; }
+}
+
+@test "AB#1135: github asks for the name of the very field that it writes a Satisfies reference to" {
+  links_case "$BOARDS" github
+  # The stub calls no other field Satisfies.
+  links_port GH_FIELD_SATISFIES_ID=PVTF_other link_items 7 9 Satisfies
+  [ "$rc" -eq 2 ] && [ -z "$(links_observe_github)" ] || { echo "exited $rc, wrote '$(links_observe_github)'"; return 1; }
+  grep -q 'could not read .*Satisfies.*nothing written' "$CASE_DIR/err" || { cat "$CASE_DIR/err"; return 1; }
+}
+
+@test "AB#1135: github link_items is PERFORMED only when GitHub's answer names what was changed" {
+  local type answer
+  links_case "$BOARDS" github
+  while read -r type answer; do
+    links_port STUB_WRITE_ANSWER="$answer" link_items 7 9 "$type"
+    [ "$rc" -eq 2 ] || { echo "$type '$answer' exited $rc"; return 1; }
+    grep -q "link_items #7 -> #9 ($type) .*outcome is unknown" "$CASE_DIR/err" || { echo "$type '$answer': $(cat "$CASE_DIR/err")"; return 1; }
+  done <<'ROWS'
+Parent
+Parent {"data":{"addSubIssue":null}}
+Parent {"data":{"addSubIssue":{"issue":null}}}
+Parent {"data":{"addSubIssue":{"issue":{"number":9}}}}
+Child {"data":{"addSubIssue":{"issue":{"number":7}}}}
+Satisfies
+Satisfies {"data":{"updateProjectV2ItemFieldValue":null}}
+Satisfies {"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PVTI_other"}}}}
+ROWS
+}
+
+@test "AB#1135: github link_items is PERFORMED for ids given with leading zeros, for every link type that writes a field or relation" {
+  local type observed
+  for type in Parent Child Predecessor Successor Satisfies; do
+    links_case "$BOARDS" github
+    links_port link_items 04 005 "$type"
+    [ "$rc" -eq 0 ] || { echo "$type exited $rc: $(cat "$CASE_DIR/err")"; return 1; }
+    observed="$(links_observe_github)"
+    [ "$observed" = "$(links_canonical "$type" 4 5)" ] || { echo "$type wrote '$observed'"; return 1; }
+  done
+}
+
 # links_utf8_locale — a UTF-8 locale of this machine, or nothing.
 links_utf8_locale() {
   local all; all="$(locale -a 2>/dev/null | grep -iE '\.utf-?8$')"
@@ -615,11 +749,13 @@ links_check_spellings() {
   # Another case is the same type, shown under the adapter's own spelling.
   for pat in dummy ''; do
     calls+=(link_items "$pat" pArEnT Parent link_items "$pat" cHiLd Child link_items "$pat" rElAtEd Related
-      unlink_items "$pat" pArEnT Parent unlink_items "$pat" rElAtEd Related)
+      unlink_items "$pat" pArEnT Parent unlink_items "$pat" rElAtEd Related
+      link_items "$pat" pReDeCeSsOr Predecessor link_items "$pat" sUcCeSsOr Successor
+      unlink_items "$pat" pReDeCeSsOr Predecessor unlink_items "$pat" sUcCeSsOr Successor)
   done
 
   links_case "$BOARDS" azuredevops
-  jq -n '{id: 7, rev: 4, relations: [("Hierarchy-Forward", "Hierarchy-Reverse", "Related")
+  jq -n '{id: 7, rev: 4, relations: [("Hierarchy-Forward", "Hierarchy-Reverse", "Related", "Dependency-Forward", "Dependency-Reverse")
     | {rel: "System.LinkTypes.\(.)", url: "https://dev.azure.com/o/p/_apis/wit/workItems/9"}]}' >"$CASE_DIR/item.json"
   # One shell for all calls, each in a subshell with its own log and streams.
   # shellcheck disable=SC2016  # expanded by the inner shell
@@ -632,7 +768,7 @@ links_check_spellings() {
     done' _ "$BOARDS" "${calls[@]}"
 
   n=$((${#calls[@]} / 4)) d="$CASE_DIR"
-  [ "$n" -ge 74 ]
+  [ "$n" -ge 114 ]
   for ((i = 1; i <= n; i++)); do
     op="${calls[i * 4 - 4]}" pat="${calls[i * 4 - 3]}" bad="${calls[i * 4 - 2]}" type="${calls[i * 4 - 1]}"
     at="LC_ALL=$1 $op $(printf '%q' "$bad") (PAT '$pat')"
